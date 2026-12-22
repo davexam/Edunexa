@@ -1,0 +1,6 @@
+{
+  "name": "EduNexa",
+  "description": "Multi-tenant video course hosting, live classroom, student assessment, and school management platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
