@@ -632,10 +632,28 @@ export function SchoolAdminDashboard({
       {section === 'subscription' && (
         <div className="rounded-2xl border border-slate-200 bg-white p-6 max-w-2xl space-y-4">
           <h2 className="text-lg font-bold text-slate-900">School Subscription</h2>
-          <p className="text-sm text-slate-700">Current Plan: <strong>{String(subscription?.plan_name || 'Trial')}</strong> · Status: <StatusText status={String(subscription?.subscription_status || 'trial')} /></p>
-          <p className="text-xs text-slate-500 tabular-nums">Expiry Date: {String(subscription?.expiry_date || '—')} · Student limit: {String(subscription?.student_limit || 0)} · Teacher limit: {String(subscription?.teacher_limit || 0)}</p>
+          <p className="text-sm text-slate-700">
+            Current Plan: <strong>{String(subscription?.plan_name || 'Basic')}</strong> · Status: <StatusText status={String(subscription?.subscription_status || 'trial')} />
+          </p>
+          <div className="grid sm:grid-cols-2 gap-3 text-xs">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+              <p className="text-slate-500">Rate (Teachers Included Free)</p>
+              <p className="mt-1 font-bold text-slate-900 tabular-nums">
+                {formatCurrency(Number(subscription?.monthly_price || 500))}/student/mo · {formatCurrency(Number(subscription?.term_price || Number(subscription?.monthly_price || 500) * 3))}/term
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+              <p className="text-slate-500">Billing Cycle &amp; Headcount</p>
+              <p className="mt-1 font-bold text-slate-900 tabular-nums">
+                {subscription?.billing_cycle === 'quarterly' ? 'Per Term (3 Months)' : 'Monthly'} · {String(subscription?.student_count || 1)} registered students
+              </p>
+            </div>
+          </div>
+          <p className="text-xs text-slate-500 tabular-nums">
+            Expiry Date: {String(subscription?.expiry_date || '—')} · Locked Total: {formatCurrency(Number(subscription?.price_locked || 0))} · Teachers have institutional access at no separate fee.
+          </p>
           <div className="rounded-xl bg-blue-50 border border-blue-200 p-4 text-xs text-blue-900">
-            Grace-period protection: Expired subscriptions never automatically delete historical academic records or published results. Renewal and billing access remain available.
+            Grace-period protection: Expired subscriptions never automatically delete historical academic records or published results. Renewal and billing access remain available monthly or per academic term.
           </div>
         </div>
       )}

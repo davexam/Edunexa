@@ -3,24 +3,91 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const remoteUrl = (process.env.TURSO_DATABASE_URL || '').trim();
-export const isRemoteDb = Boolean(remoteUrl);
+const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NETLIFY);
 
-let dbUrl: string;
-if (isRemoteDb) {
-  dbUrl = remoteUrl;
-} else {
+function getRemoteUrl(): string {
+  return (process.env.TURSO_DATABASE_URL || '').trim().replace(/^["']|["']$/g, '');
+}
+
+function getAuthToken(): string | undefined {
+  const token = (process.env.TURSO_AUTH_TOKEN || '').trim().replace(/^["']|["']$/g, '');
+  return token || undefined;
+}
+
+export const isRemoteDb = Boolean(getRemoteUrl());
+
+let cachedClient: Client | null = null;
+let cachedUrl = '';
+
+export function getLibsqlClient(): Client {
+  const remoteUrl = getRemoteUrl();
+  if (remoteUrl) {
+    if (!/^(libsql|https?|wss?|file):/i.test(remoteUrl)) {
+      const err = new Error('TURSO_DATABASE_URL must start with libsql://, https://, or wss://.');
+      (err as Error & { code?: string }).code = 'DB_CONFIG_ERROR';
+      throw err;
+    }
+    if (cachedClient && cachedUrl === remoteUrl) return cachedClient;
+    cachedUrl = remoteUrl;
+    cachedClient = createClient({
+      url: remoteUrl,
+      authToken: getAuthToken(),
+    });
+    return cachedClient;
+  }
+
+  if (isServerless) {
+    const err = new Error(
+      'Database is not configured. Add TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in Vercel Project Settings → Environment Variables, then redeploy.'
+    );
+    (err as Error & { code?: string }).code = 'DB_CONFIG_ERROR';
+    throw err;
+  }
+
   const DATA_DIR = path.resolve(process.cwd(), 'data');
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  dbUrl = `file:${path.join(DATA_DIR, 'edunexa.sqlite')}`;
+  const localUrl = `file:${path.join(DATA_DIR, 'edunexa.sqlite')}`;
+  if (cachedClient && cachedUrl === localUrl) return cachedClient;
+  cachedUrl = localUrl;
+  cachedClient = createClient({ url: localUrl });
+  return cachedClient;
 }
 
-export const libsql: Client = createClient({
-  url: dbUrl,
-  authToken: isRemoteDb ? (process.env.TURSO_AUTH_TOKEN || '').trim() || undefined : undefined,
-});
+export async function getDbStatus(): Promise<{
+  mode: 'turso' | 'local_sqlite' | 'unconfigured';
+  configured: boolean;
+  connected: boolean;
+  error?: string;
+}> {
+  const remoteUrl = getRemoteUrl();
+  if (!remoteUrl && isServerless) {
+    return {
+      mode: 'unconfigured',
+      configured: false,
+      connected: false,
+      error: 'TURSO_DATABASE_URL is not set in Vercel Environment Variables.',
+    };
+  }
+  try {
+    const client = getLibsqlClient();
+    await client.execute('SELECT 1');
+    return {
+      mode: remoteUrl ? 'turso' : 'local_sqlite',
+      configured: true,
+      connected: true,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to reach database.';
+    return {
+      mode: remoteUrl ? 'turso' : 'local_sqlite',
+      configured: Boolean(remoteUrl || !isServerless),
+      connected: false,
+      error: message,
+    };
+  }
+}
 
 function normalizeArgs(rawArgs: unknown[]): InValue[] {
   return rawArgs.map((a) => {
@@ -32,21 +99,21 @@ function normalizeArgs(rawArgs: unknown[]): InValue[] {
 
 export const db = {
   async exec(sql: string): Promise<void> {
-    await libsql.executeMultiple(sql);
+    await getLibsqlClient().executeMultiple(sql);
   },
   prepare(sql: string) {
     return {
       async get<T = Record<string, unknown>>(...args: unknown[]): Promise<T | undefined> {
-        const res = await libsql.execute({ sql, args: normalizeArgs(args) });
+        const res = await getLibsqlClient().execute({ sql, args: normalizeArgs(args) });
         if (!res.rows.length) return undefined;
         return { ...res.rows[0] } as T;
       },
       async all<T = Record<string, unknown>>(...args: unknown[]): Promise<T[]> {
-        const res = await libsql.execute({ sql, args: normalizeArgs(args) });
+        const res = await getLibsqlClient().execute({ sql, args: normalizeArgs(args) });
         return res.rows.map((r) => ({ ...r }) as T);
       },
       async run(...args: unknown[]): Promise<{ changes: number; lastInsertRowid: bigint | number | undefined }> {
-        const res = await libsql.execute({ sql, args: normalizeArgs(args) });
+        const res = await getLibsqlClient().execute({ sql, args: normalizeArgs(args) });
         return { changes: res.rowsAffected, lastInsertRowid: res.lastInsertRowid };
       },
     };
@@ -82,7 +149,9 @@ export async function initSchema(): Promise<void> {
       name TEXT NOT NULL UNIQUE,
       description TEXT NOT NULL DEFAULT '',
       monthly_price REAL NOT NULL DEFAULT 0,
+      term_price REAL NOT NULL DEFAULT 0,
       annual_price REAL NOT NULL DEFAULT 0,
+      billing_model TEXT NOT NULL DEFAULT 'per_student',
       currency TEXT NOT NULL DEFAULT 'NGN',
       student_limit INTEGER NOT NULL DEFAULT 100,
       teacher_limit INTEGER NOT NULL DEFAULT 20,
@@ -95,6 +164,7 @@ export async function initSchema(): Promise<void> {
       ai_quota_limit INTEGER NOT NULL DEFAULT 200,
       trial_duration_days INTEGER NOT NULL DEFAULT 14,
       feature_configuration TEXT NOT NULL DEFAULT '{}',
+      included_features TEXT NOT NULL DEFAULT '[]',
       status TEXT NOT NULL DEFAULT 'active',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -123,6 +193,7 @@ export async function initSchema(): Promise<void> {
       school_id TEXT NOT NULL,
       plan_id TEXT NOT NULL,
       billing_cycle TEXT NOT NULL DEFAULT 'monthly',
+      student_count INTEGER NOT NULL DEFAULT 1,
       start_date TEXT NOT NULL,
       expiry_date TEXT NOT NULL,
       renewal_date TEXT,
@@ -947,117 +1018,269 @@ export async function initSchema(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
   `);
-  // Safe additive migration for pre-existing local SQLite databases
-  try {
-    await db.prepare('ALTER TABLE live_class_participants ADD COLUMN last_seen_at TEXT').run();
-  } catch {
-    // Column already exists
+  // Safe additive migrations for pre-existing local SQLite / Turso databases
+  const migrations = [
+    'ALTER TABLE live_class_participants ADD COLUMN last_seen_at TEXT',
+    'ALTER TABLE subscription_plans ADD COLUMN term_price REAL NOT NULL DEFAULT 0',
+    "ALTER TABLE subscription_plans ADD COLUMN billing_model TEXT NOT NULL DEFAULT 'per_student'",
+    "ALTER TABLE subscription_plans ADD COLUMN included_features TEXT NOT NULL DEFAULT '[]'",
+    'ALTER TABLE subscriptions ADD COLUMN student_count INTEGER NOT NULL DEFAULT 1',
+  ];
+  for (const stmt of migrations) {
+    try {
+      await db.prepare(stmt).run();
+    } catch {
+      // Column already exists
+    }
   }
+}
+
+export const INSTITUTIONAL_PLANS = [
+  {
+    id: 'plan_basic',
+    name: 'Basic',
+    description: 'Essential digital school administration, attendance, materials, and assignments — teachers included free.',
+    monthly_price: 500,
+    term_price: 1500,
+    annual_price: 6000,
+    billing_model: 'per_student',
+    student_limit: 500,
+    teacher_limit: 100,
+    admin_limit: 5,
+    storage_limit: 10240,
+    live_class_limit: 0,
+    live_participant_limit: 0,
+    recording_allowance_mb: 0,
+    assessment_allowance: 100,
+    ai_quota_limit: 0,
+    trial_duration_days: 0,
+    feature_configuration: JSON.stringify({
+      parent_dashboard: false,
+      online_exams: false,
+      automated_grading: false,
+      report_cards: false,
+      fee_management: false,
+      live_video: false,
+      live_chat: false,
+      recordings: false,
+      ai_assistant: false,
+      advanced_ai: false,
+      advanced_analytics: false,
+      custom_branding: false,
+      priority_support: false,
+    }),
+    included_features: JSON.stringify([
+      'School administrator dashboard',
+      'Student and teacher dashboards',
+      'Student and teacher registration',
+      'Attendance management',
+      'Course materials',
+      'Assignment management',
+      'Basic academic records',
+      'School announcements',
+    ]),
+  },
+  {
+    id: 'plan_standard',
+    name: 'Standard',
+    description: 'Everything in Basic, plus CBT exams, automated grading, report cards, parent portal, fees, and basic AI.',
+    monthly_price: 1000,
+    term_price: 3000,
+    annual_price: 12000,
+    billing_model: 'per_student',
+    student_limit: 1500,
+    teacher_limit: 250,
+    admin_limit: 10,
+    storage_limit: 51200,
+    live_class_limit: 0,
+    live_participant_limit: 0,
+    recording_allowance_mb: 0,
+    assessment_allowance: 500,
+    ai_quota_limit: 500,
+    trial_duration_days: 0,
+    feature_configuration: JSON.stringify({
+      parent_dashboard: true,
+      online_exams: true,
+      automated_grading: true,
+      report_cards: true,
+      fee_management: true,
+      live_video: false,
+      live_chat: false,
+      recordings: false,
+      ai_assistant: true,
+      advanced_ai: false,
+      advanced_analytics: false,
+      custom_branding: false,
+      priority_support: false,
+    }),
+    included_features: JSON.stringify([
+      'Everything in Basic, plus:',
+      'Parent dashboard',
+      'Online examinations and CBT',
+      'Automated grading',
+      'Digital report cards',
+      'School fee management',
+      'Basic AI learning assistant',
+      'Student performance tracking',
+    ]),
+  },
+  {
+    id: 'plan_pro',
+    name: 'Pro',
+    description: 'Everything in Standard, plus live video classes, chat, recorded lectures, advanced AI tutoring, and analytics.',
+    monthly_price: 5000,
+    term_price: 15000,
+    annual_price: 60000,
+    billing_model: 'per_student',
+    student_limit: 5000,
+    teacher_limit: 500,
+    admin_limit: 20,
+    storage_limit: 204800,
+    live_class_limit: 150,
+    live_participant_limit: 250,
+    recording_allowance_mb: 102400,
+    assessment_allowance: 2500,
+    ai_quota_limit: 2500,
+    trial_duration_days: 0,
+    feature_configuration: JSON.stringify({
+      parent_dashboard: true,
+      online_exams: true,
+      automated_grading: true,
+      report_cards: true,
+      fee_management: true,
+      live_video: true,
+      live_chat: true,
+      recordings: true,
+      ai_assistant: true,
+      advanced_ai: true,
+      advanced_analytics: true,
+      custom_branding: false,
+      priority_support: false,
+    }),
+    included_features: JSON.stringify([
+      'Everything in Standard, plus:',
+      'Live video classes',
+      'Live chat and messaging',
+      'Recorded lectures',
+      'Advanced AI tutoring',
+      'AI-generated practice questions',
+      'Advanced performance analytics',
+      'Personalised learning recommendations',
+    ]),
+  },
+  {
+    id: 'plan_premium',
+    name: 'Premium',
+    description: 'Everything in Pro, plus personalised AI study plans, AI exam generators, custom branding, and priority support.',
+    monthly_price: 10000,
+    term_price: 30000,
+    annual_price: 120000,
+    billing_model: 'per_student',
+    student_limit: 10000,
+    teacher_limit: 1000,
+    admin_limit: 50,
+    storage_limit: 1048576,
+    live_class_limit: 500,
+    live_participant_limit: 500,
+    recording_allowance_mb: 512000,
+    assessment_allowance: 10000,
+    ai_quota_limit: 10000,
+    trial_duration_days: 0,
+    feature_configuration: JSON.stringify({
+      parent_dashboard: true,
+      online_exams: true,
+      automated_grading: true,
+      report_cards: true,
+      fee_management: true,
+      live_video: true,
+      live_chat: true,
+      recordings: true,
+      ai_assistant: true,
+      advanced_ai: true,
+      advanced_analytics: true,
+      custom_branding: true,
+      priority_support: true,
+    }),
+    included_features: JSON.stringify([
+      'Everything in Pro, plus:',
+      'Advanced AI-powered learning',
+      'Personalised AI study plans',
+      'AI-generated examinations and assignments',
+      'Advanced institutional analytics',
+      'Custom school branding',
+      'Advanced reporting',
+      'Priority technical support',
+    ]),
+  },
+];
+
+export async function syncSubscriptionPlans(): Promise<void> {
+  // Archive legacy flat-rate/trial plans without deleting rows (preserves foreign keys)
+  await db.prepare(`UPDATE subscription_plans SET status = 'archived' WHERE id IN ('plan_trial', 'plan_enterprise')`).run();
+
+  for (const p of INSTITUTIONAL_PLANS) {
+    const existing = (await db.prepare('SELECT id FROM subscription_plans WHERE id = ?').get(p.id)) as { id: string } | undefined;
+    if (existing) {
+      await db.prepare(`
+        UPDATE subscription_plans
+        SET name = ?, description = ?, monthly_price = ?, term_price = ?, annual_price = ?, billing_model = ?,
+            currency = 'NGN', student_limit = ?, teacher_limit = ?, admin_limit = ?, storage_limit = ?,
+            live_class_limit = ?, live_participant_limit = ?, recording_allowance_mb = ?,
+            assessment_allowance = ?, ai_quota_limit = ?, trial_duration_days = ?,
+            feature_configuration = ?, included_features = ?, status = 'active'
+        WHERE id = ?
+      `).run(
+        p.name, p.description, p.monthly_price, p.term_price, p.annual_price, p.billing_model,
+        p.student_limit, p.teacher_limit, p.admin_limit, p.storage_limit,
+        p.live_class_limit, p.live_participant_limit, p.recording_allowance_mb,
+        p.assessment_allowance, p.ai_quota_limit, p.trial_duration_days,
+        p.feature_configuration, p.included_features, p.id,
+      );
+    } else {
+      await db.prepare(`
+        INSERT INTO subscription_plans (
+          id, name, description, monthly_price, term_price, annual_price, billing_model, currency,
+          student_limit, teacher_limit, admin_limit, storage_limit, live_class_limit,
+          live_participant_limit, recording_allowance_mb, assessment_allowance, ai_quota_limit,
+          trial_duration_days, feature_configuration, included_features, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'NGN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+      `).run(
+        p.id, p.name, p.description, p.monthly_price, p.term_price, p.annual_price, p.billing_model,
+        p.student_limit, p.teacher_limit, p.admin_limit, p.storage_limit, p.live_class_limit,
+        p.live_participant_limit, p.recording_allowance_mb, p.assessment_allowance, p.ai_quota_limit,
+        p.trial_duration_days, p.feature_configuration, p.included_features,
+      );
+    }
+  }
+
+  // Align feature flag plan scoping with the new Pro/Premium tier breakdown
+  await db.prepare(`
+    UPDATE feature_flags SET plan_ids = ? WHERE feature_name IN ('recording_library', 'advanced_analytics')
+  `).run(JSON.stringify(['plan_pro', 'plan_premium']));
+  // Keep Meridian demo school linked to an active Basic tier record if it was on archived plan_trial
+  await db.prepare(`UPDATE subscriptions SET plan_id = 'plan_basic' WHERE id = 'sub_meridian' AND plan_id = 'plan_trial'`).run();
 }
 
 export async function seedIfEmpty(): Promise<void> {
   const existing = (await db.prepare('SELECT COUNT(*) as c FROM schools').get()) as { c: number } | undefined;
   if ((existing?.c ?? 0) > 0) return;
 
-  // Plans
-  const plans = [
-    {
-      id: 'plan_trial',
-      name: 'Free Trial',
-      description: '14-day evaluation for schools and tutorial centres exploring EduNexa.',
-      monthly_price: 0,
-      annual_price: 0,
-      student_limit: 50,
-      teacher_limit: 10,
-      admin_limit: 2,
-      storage_limit: 2048,
-      live_class_limit: 5,
-      live_participant_limit: 25,
-      recording_allowance_mb: 512,
-      assessment_allowance: 20,
-      ai_quota_limit: 30,
-      trial_duration_days: 14,
-      feature_configuration: JSON.stringify({ live_video: true, recordings: false, ai_assistant: true, report_cards: true, question_bank: false, advanced_analytics: false }),
-    },
-    {
-      id: 'plan_basic',
-      name: 'Basic',
-      description: 'Essential course management, assignments, attendance, and parent portal.',
-      monthly_price: 45000,
-      annual_price: 450000,
-      student_limit: 200,
-      teacher_limit: 25,
-      admin_limit: 3,
-      storage_limit: 10240,
-      live_class_limit: 20,
-      live_participant_limit: 60,
-      recording_allowance_mb: 2048,
-      assessment_allowance: 100,
-      ai_quota_limit: 150,
-      trial_duration_days: 0,
-      feature_configuration: JSON.stringify({ live_video: true, recordings: false, ai_assistant: true, report_cards: true, question_bank: true, advanced_analytics: false }),
-    },
-    {
-      id: 'plan_standard',
-      name: 'Standard',
-      description: 'Full live classrooms, automated exams, question bank, and fee collection.',
-      monthly_price: 95000,
-      annual_price: 950000,
-      student_limit: 600,
-      teacher_limit: 60,
-      admin_limit: 6,
-      storage_limit: 51200,
-      live_class_limit: 60,
-      live_participant_limit: 120,
-      recording_allowance_mb: 15360,
-      assessment_allowance: 500,
-      ai_quota_limit: 600,
-      trial_duration_days: 0,
-      feature_configuration: JSON.stringify({ live_video: true, recordings: true, ai_assistant: true, report_cards: true, question_bank: true, advanced_analytics: false }),
-    },
-    {
-      id: 'plan_premium',
-      name: 'Premium',
-      description: 'Complete multi-campus suite with lecture recordings, AI grading, and analytics.',
-      monthly_price: 180000,
-      annual_price: 1800000,
-      student_limit: 2000,
-      teacher_limit: 200,
-      admin_limit: 15,
-      storage_limit: 204800,
-      live_class_limit: 250,
-      live_participant_limit: 300,
-      recording_allowance_mb: 102400,
-      assessment_allowance: 2000,
-      ai_quota_limit: 2500,
-      trial_duration_days: 0,
-      feature_configuration: JSON.stringify({ live_video: true, recordings: true, ai_assistant: true, report_cards: true, question_bank: true, advanced_analytics: true }),
-    },
-    {
-      id: 'plan_enterprise',
-      name: 'Enterprise',
-      description: 'Custom limits, dedicated AI governance, SLA support, and multi-branch oversight.',
-      monthly_price: 350000,
-      annual_price: 3500000,
-      student_limit: 10000,
-      teacher_limit: 1000,
-      admin_limit: 50,
-      storage_limit: 1048576,
-      live_class_limit: 1000,
-      live_participant_limit: 1000,
-      recording_allowance_mb: 512000,
-      assessment_allowance: 10000,
-      ai_quota_limit: 10000,
-      trial_duration_days: 0,
-      feature_configuration: JSON.stringify({ live_video: true, recordings: true, ai_assistant: true, report_cards: true, question_bank: true, advanced_analytics: true }),
-    },
-  ];
+  // Plans (Basic, Standard, Pro, Premium — per registered student, teachers included free)
   const insertPlan = db.prepare(`
-    INSERT INTO subscription_plans (id, name, description, monthly_price, annual_price, currency, student_limit, teacher_limit, admin_limit, storage_limit, live_class_limit, live_participant_limit, recording_allowance_mb, assessment_allowance, ai_quota_limit, trial_duration_days, feature_configuration, status)
-    VALUES (?, ?, ?, ?, ?, 'NGN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+    INSERT INTO subscription_plans (
+      id, name, description, monthly_price, term_price, annual_price, billing_model, currency,
+      student_limit, teacher_limit, admin_limit, storage_limit, live_class_limit,
+      live_participant_limit, recording_allowance_mb, assessment_allowance, ai_quota_limit,
+      trial_duration_days, feature_configuration, included_features, status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'NGN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
   `);
-  for (const p of plans) {
-    await insertPlan.run(p.id, p.name, p.description, p.monthly_price, p.annual_price, p.student_limit, p.teacher_limit, p.admin_limit, p.storage_limit, p.live_class_limit, p.live_participant_limit, p.recording_allowance_mb, p.assessment_allowance, p.ai_quota_limit, p.trial_duration_days, p.feature_configuration);
+  for (const p of INSTITUTIONAL_PLANS) {
+    await insertPlan.run(
+      p.id, p.name, p.description, p.monthly_price, p.term_price, p.annual_price, p.billing_model,
+      p.student_limit, p.teacher_limit, p.admin_limit, p.storage_limit, p.live_class_limit,
+      p.live_participant_limit, p.recording_allowance_mb, p.assessment_allowance, p.ai_quota_limit,
+      p.trial_duration_days, p.feature_configuration, p.included_features,
+    );
   }
 
   // Admin roles
@@ -1079,20 +1302,20 @@ export async function seedIfEmpty(): Promise<void> {
       ('sch_meridian', 'Meridian Tutorial Centre', '', 'Tutorial Centre', 'hello@meridiantutors.edu', '+234 809 555 0198', '28 Bodija Estate Road', 'Oyo', 'Nigeria', 'Africa/Lagos', 'NGN', 'trial')
   `).run();
 
-  // Subscriptions
+  // Subscriptions (institutional per-student pricing: Apex 60 students × ₦30,000/term, Meridian 180 students × ₦1,500/term)
   await db.prepare(`
-    INSERT INTO subscriptions (id, school_id, plan_id, billing_cycle, start_date, expiry_date, renewal_date, payment_status, subscription_status, price_locked)
+    INSERT INTO subscriptions (id, school_id, plan_id, billing_cycle, student_count, start_date, expiry_date, renewal_date, payment_status, subscription_status, price_locked)
     VALUES
-      ('sub_apex', 'sch_apex', 'plan_premium', 'annual', '2026-01-15', '2027-01-15', '2027-01-15', 'paid', 'active', 1800000),
-      ('sub_meridian', 'sch_meridian', 'plan_trial', 'monthly', '2026-12-10', '2026-12-24', '2026-12-24', 'trial', 'trial', 0)
+      ('sub_apex', 'sch_apex', 'plan_premium', 'quarterly', 60, '2026-09-14', '2026-12-31', '2027-01-11', 'paid', 'active', 1800000),
+      ('sub_meridian', 'sch_meridian', 'plan_basic', 'quarterly', 180, '2026-12-10', '2027-03-10', '2027-03-10', 'pending', 'trial', 270000)
   `).run();
 
   // AI usage limits
   await db.prepare(`
     INSERT INTO ai_usage_limits (id, school_id, subscription_plan_id, usage_limit, usage_consumed, reset_date)
     VALUES
-      ('ail_apex', 'sch_apex', 'plan_premium', 2500, 142, '2027-01-01'),
-      ('ail_meridian', 'sch_meridian', 'plan_trial', 30, 8, '2026-12-24')
+      ('ail_apex', 'sch_apex', 'plan_premium', 10000, 142, '2027-01-11'),
+      ('ail_meridian', 'sch_meridian', 'plan_basic', 0, 0, '2027-03-10')
   `).run();
 
   // Users (password for demo accounts: EduNexa2026!)
@@ -1394,7 +1617,7 @@ export async function seedIfEmpty(): Promise<void> {
       ('pay_2', 'sch_apex', NULL, 'sf_1', 'ENX-FEE-20261110-42', 200000, 'NGN', 'card', 'school_fee', 'successful', '2026-11-10T14:05:00Z', '2026-11-10T14:04:00Z'),
       ('pay_3', 'sch_apex', NULL, 'sf_2', 'ENX-FEE-20261112-43', 35000, 'NGN', 'card', 'school_fee', 'successful', '2026-11-12T09:30:00Z', '2026-11-12T09:29:00Z'),
       ('pay_4', 'sch_apex', 'sub_apex', NULL, 'ENX-SUB-20260615-02', 180000, 'NGN', 'card', 'addon', 'successful', '2026-06-15T11:00:00Z', '2026-06-15T10:58:00Z'),
-      ('pay_5', 'sch_meridian', 'sub_meridian', NULL, 'ENX-SUB-20261215-09', 95000, 'NGN', 'card', 'subscription', 'pending', NULL, '2026-12-15T16:40:00Z')
+      ('pay_5', 'sch_meridian', 'sub_meridian', NULL, 'ENX-SUB-20261215-09', 270000, 'NGN', 'card', 'subscription', 'pending', NULL, '2026-12-15T16:40:00Z')
   `).run();
 
   // Promotions
@@ -1402,13 +1625,13 @@ export async function seedIfEmpty(): Promise<void> {
     INSERT INTO promotions (id, name, code, discount_type, discount_value, applicable_plan_id, start_date, expiry_date, usage_limit, usage_count, status)
     VALUES
       ('prm_1', 'New School Launch Offer', 'WELCOME20', 'percentage', 20, 'plan_standard', '2026-01-01', '2027-06-30', 200, 14, 'active'),
-      ('prm_2', 'Annual Upgrade Credit', 'ANNUAL50K', 'fixed', 50000, 'plan_premium', '2026-01-01', '2027-12-31', 100, 6, 'active')
+      ('prm_2', 'Termly Upgrade Discount', 'TERMLY10', 'percentage', 10, 'plan_premium', '2026-01-01', '2027-12-31', 100, 6, 'active')
   `).run();
 
   // Feature Flags
   const flags = [
-    ['ff_live', 'live_video', 'Live Video Classrooms', 'Real-time multi-party classrooms and screen sharing', 1, 'all'],
-    ['ff_chat', 'chat_rooms', 'Real-Time Chat Rooms', 'Course discussions, live class chat, and permitted DMs', 1, 'all'],
+    ['ff_live', 'live_video', 'Live Video Classrooms', 'Real-time multi-party classrooms and screen sharing', 1, 'selected_plans'],
+    ['ff_chat', 'chat_rooms', 'Real-Time Chat Rooms', 'Course discussions, live class chat, and permitted DMs', 1, 'selected_plans'],
     ['ff_exams', 'online_exams', 'Online Examinations', 'Server-timed assessments with auto-save and auto-grading', 1, 'all'],
     ['ff_rec', 'recording_library', 'Recording Library', 'Recorded live class hosting and resume playback', 1, 'selected_plans'],
     ['ff_reports', 'report_cards', 'Digital Report Cards', 'PDF and printable institutional report cards', 1, 'all'],
@@ -1417,7 +1640,7 @@ export async function seedIfEmpty(): Promise<void> {
   ];
   const insertFlag = db.prepare(`INSERT INTO feature_flags (id, feature_name, label, description, enabled, scope, plan_ids) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   for (const f of flags) {
-    await insertFlag.run(f[0], f[1], f[2], f[3], f[4], f[5], f[5] === 'selected_plans' ? JSON.stringify(['plan_standard', 'plan_premium', 'plan_enterprise']) : '[]');
+    await insertFlag.run(f[0], f[1], f[2], f[3], f[4], f[5], f[5] === 'selected_plans' ? JSON.stringify(['plan_pro', 'plan_premium']) : '[]');
   }
 
   // Notifications
@@ -1437,7 +1660,7 @@ export async function seedIfEmpty(): Promise<void> {
     INSERT INTO support_tickets (id, ticket_ref, school_id, user_id, subject, description, category, priority, status, assigned_to)
     VALUES
       ('tkt_1', 'ENX-TKT-1042', 'sch_apex', 'usr_sadmin', 'Custom Report Card Crest Placement', 'Requesting confirmation on PNG dimensions for uploading our school crest onto printed report cards.', 'Academic Setup', 'medium', 'in_progress', 'usr_global'),
-      ('tkt_2', 'ENX-TKT-1043', 'sch_meridian', 'usr_m_admin', 'Upgrade Quote for Standard Plan', 'We expect 180 JAMB candidates next quarter and want to review annual pricing with WELCOME20.', 'Billing', 'high', 'open', NULL)
+      ('tkt_2', 'ENX-TKT-1043', 'sch_meridian', 'usr_m_admin', 'Upgrade Quote for Standard Plan', 'We expect 180 JAMB candidates next term and want to review quarterly per-student pricing (₦3,000/student) with WELCOME20.', 'Billing', 'high', 'open', NULL)
   `).run();
 
   await db.prepare(`
@@ -1485,6 +1708,7 @@ export function ensureDbReady(): Promise<void> {
     initPromise = (async () => {
       await initSchema();
       await seedIfEmpty();
+      await syncSubscriptionPlans();
     })().catch((err) => {
       initPromise = null;
       throw err;

@@ -10,10 +10,19 @@ export const publicAndAuthRouter = Router();
 publicAndAuthRouter.get('/public/plans', asyncHandler(async (_req, res) => {
   const plans = (await db.prepare(`SELECT * FROM subscription_plans WHERE status = 'active' ORDER BY monthly_price ASC`).all()) as Array<Record<string, unknown>>;
   res.json({
-    plans: plans.map((p) => ({
-      ...p,
-      feature_configuration: JSON.parse(String(p.feature_configuration || '{}')),
-    })),
+    plans: plans.map((p) => {
+      let featureConfig: Record<string, boolean> = {};
+      let includedFeatures: string[] = [];
+      try { featureConfig = JSON.parse(String(p.feature_configuration || '{}')); } catch { featureConfig = {}; }
+      try { includedFeatures = JSON.parse(String(p.included_features || '[]')); } catch { includedFeatures = []; }
+      return {
+        ...p,
+        term_price: Number(p.term_price || Number(p.monthly_price || 0) * 3),
+        billing_model: String(p.billing_model || 'per_student'),
+        feature_configuration: featureConfig,
+        included_features: includedFeatures,
+      };
+    }),
   });
 }));
 
@@ -77,7 +86,9 @@ publicAndAuthRouter.post('/public/register-school', rateLimit('reg_school', 5, 6
     adminName: z.string().trim().min(2).max(120),
     adminEmail: z.string().trim().email(),
     adminPassword: z.string().min(8).max(100),
-    planId: z.string().trim().default('plan_trial'),
+    planId: z.string().trim().default('plan_basic'),
+    billingCycle: z.enum(['monthly', 'quarterly']).default('monthly'),
+    studentCount: z.coerce.number().int().min(1).max(50000).default(100),
     promoCode: z.string().trim().optional().default(''),
   });
   const parsed = schema.safeParse(req.body);
@@ -98,16 +109,25 @@ publicAndAuthRouter.post('/public/register-school', rateLimit('reg_school', 5, 6
   }
 
   const plan = (await db.prepare('SELECT * FROM subscription_plans WHERE id = ? AND status = ?').get(d.planId, 'active')) as
-    | { id: string; ai_quota_limit: number; monthly_price: number; trial_duration_days: number }
+    | { id: string; name: string; ai_quota_limit: number; monthly_price: number; term_price: number; trial_duration_days: number }
     | undefined;
   const chosenPlan =
     plan ||
-    ((await db.prepare('SELECT * FROM subscription_plans WHERE id = ?').get('plan_trial')) as {
+    ((await db.prepare(`SELECT * FROM subscription_plans WHERE status = 'active' ORDER BY monthly_price ASC LIMIT 1`).get()) as {
       id: string;
+      name: string;
       ai_quota_limit: number;
       monthly_price: number;
+      term_price: number;
       trial_duration_days: number;
     });
+
+  // Always compute subscription total server-side from authoritative per-student plan rates × student count
+  const unitPrice =
+    d.billingCycle === 'quarterly'
+      ? Number(chosenPlan.term_price || chosenPlan.monthly_price * 3)
+      : Number(chosenPlan.monthly_price);
+  const subtotal = unitPrice * d.studentCount;
 
   let discount = 0;
   if (d.promoCode) {
@@ -115,24 +135,25 @@ publicAndAuthRouter.post('/public/register-school', rateLimit('reg_school', 5, 6
       SELECT * FROM promotions WHERE UPPER(code) = UPPER(?) AND status = 'active'
       AND date(start_date) <= date('now') AND date(expiry_date) >= date('now')
       AND usage_count < usage_limit
-    `).get(d.promoCode)) as { id: string; discount_type: string; discount_value: number } | undefined;
-    if (promo) {
-      discount = promo.discount_type === 'percentage' ? (chosenPlan.monthly_price * promo.discount_value) / 100 : promo.discount_value;
+    `).get(d.promoCode)) as { id: string; discount_type: string; discount_value: number; applicable_plan_id: string | null } | undefined;
+    if (promo && (!promo.applicable_plan_id || promo.applicable_plan_id === chosenPlan.id)) {
+      discount = promo.discount_type === 'percentage' ? (subtotal * promo.discount_value) / 100 : promo.discount_value;
       await db.prepare('UPDATE promotions SET usage_count = usage_count + 1 WHERE id = ?').run(promo.id);
     }
   }
+  const totalAmount = Math.max(0, Math.round(subtotal - discount));
 
   const schoolId = newId('sch');
   const adminId = newId('usr');
   const subId = newId('sub');
   const nowDate = new Date();
-  const isTrial = chosenPlan.id === 'plan_trial';
-  const expiry = new Date(nowDate.getTime() + (isTrial ? 14 : 30) * 86400_000).toISOString().slice(0, 10);
+  const durationDays = d.billingCycle === 'quarterly' ? 90 : 30;
+  const expiry = new Date(nowDate.getTime() + durationDays * 86400_000).toISOString().slice(0, 10);
 
   await db.prepare(`
     INSERT INTO schools (id, school_name, institution_type, email, phone, address, state, country, timezone, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(schoolId, d.schoolName, d.institutionType, d.schoolEmail.toLowerCase(), d.phone, d.address, d.state, d.country, d.timezone, isTrial ? 'trial' : 'pending_verification');
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_verification')
+  `).run(schoolId, d.schoolName, d.institutionType, d.schoolEmail.toLowerCase(), d.phone, d.address, d.state, d.country, d.timezone);
 
   await db.prepare(`
     INSERT INTO users (id, school_id, full_name, email, password_hash, phone, role, identifier_code, designation, account_status)
@@ -140,9 +161,9 @@ publicAndAuthRouter.post('/public/register-school', rateLimit('reg_school', 5, 6
   `).run(adminId, schoolId, d.adminName, d.adminEmail.toLowerCase(), hashPassword(d.adminPassword), d.phone, `ADM-${crypto.randomInt(1000, 9999)}`);
 
   await db.prepare(`
-    INSERT INTO subscriptions (id, school_id, plan_id, billing_cycle, start_date, expiry_date, renewal_date, payment_status, subscription_status, price_locked)
-    VALUES (?, ?, ?, 'monthly', ?, ?, ?, ?, ?, ?)
-  `).run(subId, schoolId, chosenPlan.id, nowDate.toISOString().slice(0, 10), expiry, expiry, isTrial ? 'trial' : 'pending', isTrial ? 'trial' : 'pending', Math.max(0, chosenPlan.monthly_price - discount));
+    INSERT INTO subscriptions (id, school_id, plan_id, billing_cycle, student_count, start_date, expiry_date, renewal_date, payment_status, subscription_status, price_locked)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', ?)
+  `).run(subId, schoolId, chosenPlan.id, d.billingCycle, d.studentCount, nowDate.toISOString().slice(0, 10), expiry, expiry, totalAmount);
 
   await db.prepare(`
     INSERT INTO ai_usage_limits (id, school_id, subscription_plan_id, usage_limit, usage_consumed, reset_date)
@@ -170,15 +191,21 @@ publicAndAuthRouter.post('/public/register-school', rateLimit('reg_school', 5, 6
     JSON.stringify({ assignment: 10, test: 20, midterm: 20, final_exam: 50 })
   );
 
-  await recordAudit(null, 'school.registered', 'school', schoolId, '', d.schoolName, isTrial ? '14-day trial activated' : 'Awaiting verification & payment', schoolId);
+  await recordAudit(null, 'school.registered', 'school', schoolId, '', d.schoolName, `${chosenPlan.name} (${d.billingCycle}, ${d.studentCount} students, teachers included)`, schoolId);
 
   res.status(201).json({
     ok: true,
     schoolId,
-    status: isTrial ? 'trial' : 'pending_verification',
-    message: isTrial
-      ? 'Institution registered on a 14-day trial. You can now sign in with your administrator email.'
-      : 'Institution registration received. Your account is pending verification and payment confirmation.',
+    status: 'pending_verification',
+    billingSummary: {
+      planName: chosenPlan.name,
+      billingCycle: d.billingCycle,
+      studentCount: d.studentCount,
+      unitPrice,
+      discount: Math.round(discount),
+      totalAmount,
+    },
+    message: `Institution registered on the ${chosenPlan.name} plan (${d.studentCount} students, ${d.billingCycle === 'quarterly' ? 'per term' : 'monthly'} — teachers included free). Total due: ₦${totalAmount.toLocaleString('en-NG')}. Verification and payment confirmation are required to activate full access.`,
   });
 }));
 

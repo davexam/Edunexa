@@ -21,7 +21,9 @@ export interface PlanItem {
   name: string;
   description: string;
   monthly_price: number;
+  term_price: number;
   annual_price: number;
+  billing_model?: 'per_student' | 'flat';
   currency: string;
   student_limit: number;
   teacher_limit: number;
@@ -34,6 +36,7 @@ export interface PlanItem {
   ai_quota_limit: number;
   trial_duration_days: number;
   feature_configuration: Record<string, boolean>;
+  included_features?: string[];
   status: string;
 }
 

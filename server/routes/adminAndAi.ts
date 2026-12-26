@@ -233,7 +233,8 @@ adminAndAiRouter.get('/school-admin/overview', requireAuth, requireRole('school_
   `).get(sid, sid, sid, sid, sid, sid, sid, sid, sid, sid);
 
   const subscription = await db.prepare(`
-    SELECT sub.*, p.name as plan_name, p.student_limit, p.teacher_limit, p.storage_limit, p.ai_quota_limit, p.monthly_price
+    SELECT sub.*, p.name as plan_name, p.student_limit, p.teacher_limit, p.storage_limit, p.ai_quota_limit,
+           p.monthly_price, p.term_price, p.billing_model, p.included_features
     FROM subscriptions sub
     JOIN subscription_plans p ON p.id = sub.plan_id
     WHERE sub.school_id = ? ORDER BY sub.created_at DESC LIMIT 1
@@ -621,8 +622,19 @@ adminAndAiRouter.patch('/global-admin/users/:id/status', requireAuth, requireRol
 }));
 
 adminAndAiRouter.get('/global-admin/plans', requireAuth, requireRole('global_admin'), asyncHandler(async (_req, res) => {
-  const plans = await db.prepare('SELECT * FROM subscription_plans ORDER BY monthly_price ASC').all();
-  res.json({ plans });
+  const plans = (await db.prepare(`SELECT * FROM subscription_plans WHERE status = 'active' ORDER BY monthly_price ASC`).all()) as Array<Record<string, unknown>>;
+  res.json({
+    plans: plans.map((p) => {
+      let includedFeatures: string[] = [];
+      try { includedFeatures = JSON.parse(String(p.included_features || '[]')); } catch { includedFeatures = []; }
+      return {
+        ...p,
+        term_price: Number(p.term_price || Number(p.monthly_price || 0) * 3),
+        billing_model: String(p.billing_model || 'per_student'),
+        included_features: includedFeatures,
+      };
+    }),
+  });
 }));
 
 adminAndAiRouter.post('/global-admin/plans', requireAuth, requireRole('global_admin'), asyncHandler(async (req, res) => {
@@ -630,11 +642,14 @@ adminAndAiRouter.post('/global-admin/plans', requireAuth, requireRole('global_ad
     name: z.string().trim().min(2).max(80),
     description: z.string().trim().max(300).optional().default(''),
     monthlyPrice: z.number().min(0),
-    annualPrice: z.number().min(0),
+    termPrice: z.number().min(0).optional(),
+    annualPrice: z.number().min(0).optional(),
+    billingModel: z.enum(['per_student', 'flat']).optional().default('per_student'),
     studentLimit: z.number().int().min(1),
     teacherLimit: z.number().int().min(1),
     storageLimitMb: z.number().int().min(100),
     aiQuotaLimit: z.number().int().min(0).default(100),
+    includedFeatures: z.array(z.string().trim().min(1)).optional().default([]),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -642,11 +657,15 @@ adminAndAiRouter.post('/global-admin/plans', requireAuth, requireRole('global_ad
     return;
   }
   const d = parsed.data;
+  const termPrice = d.termPrice ?? d.monthlyPrice * 3;
+  const annualPrice = d.annualPrice ?? d.monthlyPrice * 12;
   const id = newId('plan');
   await db.prepare(`
-    INSERT INTO subscription_plans (id, name, description, monthly_price, annual_price, student_limit, teacher_limit, storage_limit, ai_quota_limit, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-  `).run(id, d.name, d.description, d.monthlyPrice, d.annualPrice, d.studentLimit, d.teacherLimit, d.storageLimitMb, d.aiQuotaLimit);
+    INSERT INTO subscription_plans (
+      id, name, description, monthly_price, term_price, annual_price, billing_model,
+      student_limit, teacher_limit, storage_limit, ai_quota_limit, included_features, status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+  `).run(id, d.name, d.description, d.monthlyPrice, termPrice, annualPrice, d.billingModel, d.studentLimit, d.teacherLimit, d.storageLimitMb, d.aiQuotaLimit, JSON.stringify(d.includedFeatures));
   await recordAudit(req.user!, 'plan.created', 'subscription_plan', id, '', d.name, 'Configured via Global Admin');
   res.status(201).json({ ok: true, id });
 }));

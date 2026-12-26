@@ -83,7 +83,7 @@ export function GlobalAdminDashboard({
   const [aiOverview, setAiOverview] = useState<{ totals: Record<string, number>; byRole: Array<{ role: string; count: number }>; quotas: Array<Record<string, unknown>>; recentLogs: Array<Record<string, unknown>> }>({ totals: {}, byRole: [], quotas: [], recentLogs: [] });
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [notifForm, setNotifForm] = useState({ title: '', message: '', recipientType: 'all_schools' });
-  const [planForm, setPlanForm] = useState({ name: '', description: '', monthlyPrice: 50000, annualPrice: 500000, studentLimit: 500, teacherLimit: 40, storageLimitMb: 20480, aiQuotaLimit: 1000 });
+  const [planForm, setPlanForm] = useState({ name: '', description: '', monthlyPrice: 500, termPrice: 1500, annualPrice: 6000, studentLimit: 500, teacherLimit: 100, storageLimitMb: 20480, aiQuotaLimit: 500 });
   const [promoForm, setPromoForm] = useState({ name: '', code: '', discountType: 'percentage', discountValue: 20, startDate: '2026-12-01', expiryDate: '2027-03-31', usageLimit: 100 });
   const [revRange, setRevRange] = useState('This Year');
 
@@ -257,16 +257,17 @@ export function GlobalAdminDashboard({
         <div className="space-y-5">
           <form onSubmit={async (e) => { e.preventDefault(); await api('/global-admin/plans', { method: 'POST', body: JSON.stringify(planForm) }); onToast('success', 'Subscription plan created.'); loadAll(); }} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 grid sm:grid-cols-4 gap-3 text-xs">
             <input required placeholder="Plan name" value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2" />
-            <input type="number" placeholder="Monthly price" value={planForm.monthlyPrice} onChange={(e) => setPlanForm({ ...planForm, monthlyPrice: Number(e.target.value) })} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2" />
-            <input type="number" placeholder="Annual price" value={planForm.annualPrice} onChange={(e) => setPlanForm({ ...planForm, annualPrice: Number(e.target.value) })} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2" />
+            <input type="number" min={0} placeholder="₦ / student / month" value={planForm.monthlyPrice} onChange={(e) => { const m = Number(e.target.value) || 0; setPlanForm({ ...planForm, monthlyPrice: m, termPrice: m * 3, annualPrice: m * 12 }); }} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2" />
+            <input type="number" min={0} placeholder="₦ / student / term (3 mo)" value={planForm.termPrice} onChange={(e) => setPlanForm({ ...planForm, termPrice: Number(e.target.value) || 0 })} className="rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2" />
             <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 font-semibold text-white">Create Plan</button>
           </form>
           <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
             {plans.map((p) => (
-              <div key={String(p.id)} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-1 text-xs">
+              <div key={String(p.id)} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-1.5 text-xs">
                 <p className="text-base font-bold text-slate-900 dark:text-white">{String(p.name)}</p>
-                <p className="text-lg font-bold text-blue-600 tabular-nums">{formatCurrency(Number(p.monthly_price))}/mo</p>
-                <p className="text-slate-500">Students: {String(p.student_limit)} · Teachers: {String(p.teacher_limit)}</p>
+                <p className="text-lg font-bold text-blue-600 tabular-nums">{formatCurrency(Number(p.monthly_price))}/student/mo</p>
+                <p className="text-xs font-semibold text-slate-600 dark:text-slate-300 tabular-nums">{formatCurrency(Number(p.term_price || Number(p.monthly_price) * 3))}/student/term</p>
+                <p className="text-emerald-700 font-medium">Teachers included free</p>
                 <p className="text-slate-500">AI Quota: {String(p.ai_quota_limit)} req/mo</p>
               </div>
             ))}

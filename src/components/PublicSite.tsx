@@ -33,20 +33,20 @@ import type { PlanItem } from '../types';
 type PublicPage = 'home' | 'about' | 'features' | 'solutions' | 'pricing' | 'contact' | 'register' | 'legal';
 
 const FEATURES_LIST = [
-  { name: 'Digital Classrooms', desc: 'Dedicated virtual spaces scoped per class and course with structured resources.', paidTier: 'Included in Free Trial & Basic+', icon: School },
-  { name: 'Live Online Lectures', desc: 'Interactive multi-party live video lessons with role-gated teacher controls.', paidTier: 'Included in Basic+', icon: Video },
-  { name: 'Recorded Lessons', desc: 'Host recorded lectures with resume-from-last-position playback and access rules.', paidTier: 'Requires Standard+', icon: PlayCircle },
-  { name: 'Course Management', desc: 'Syllabi, topics, lessons, and downloadable files across academic sessions.', paidTier: 'Included in Free Trial & Basic+', icon: BookOpen },
-  { name: 'Assignment Management', desc: 'Create deadlines, collect student uploads, allow resubmissions, and return feedback.', paidTier: 'Included in Free Trial & Basic+', icon: ClipboardList },
-  { name: 'Online Examinations', desc: 'Server-timed assessments with auto-save, access windows, and auto-submit on expiry.', paidTier: 'Included in Basic+', icon: FileCheck2 },
+  { name: 'Digital Classrooms', desc: 'Dedicated virtual spaces scoped per class and course with structured resources.', paidTier: 'Included in Basic+', icon: School },
+  { name: 'Live Online Lectures', desc: 'Interactive multi-party live video lessons with role-gated teacher controls.', paidTier: 'Requires Pro+', icon: Video },
+  { name: 'Recorded Lessons', desc: 'Host recorded lectures with resume-from-last-position playback and access rules.', paidTier: 'Requires Pro+', icon: PlayCircle },
+  { name: 'Course Management', desc: 'Syllabi, topics, lessons, and downloadable files across academic sessions.', paidTier: 'Included in Basic+', icon: BookOpen },
+  { name: 'Assignment Management', desc: 'Create deadlines, collect student uploads, allow resubmissions, and return feedback.', paidTier: 'Included in Basic+', icon: ClipboardList },
+  { name: 'Online Examinations', desc: 'Server-timed CBT assessments with auto-save, access windows, and auto-submit on expiry.', paidTier: 'Included in Standard+', icon: FileCheck2 },
   { name: 'Automated Assessment', desc: 'Deterministic auto-grading for MCQ, True/False, matching, and multiple-select keys.', paidTier: 'Included in Standard+', icon: CheckCircle2 },
-  { name: 'Student Performance Tracking', desc: 'Track scores, trends, and completion rates per subject and term.', paidTier: 'Included in Free Trial & Basic+', icon: BarChart3 },
-  { name: 'Digital Report Cards', desc: 'Customizable web, printable, and downloadable PDF institutional report cards.', paidTier: 'Included in Basic+', icon: Award },
-  { name: 'Attendance Management', desc: 'Manual class registers plus live classroom connection-duration attendance logs.', paidTier: 'Included in Free Trial & Basic+', icon: CalendarCheck },
+  { name: 'Student Performance Tracking', desc: 'Track scores, trends, and completion rates per subject and term.', paidTier: 'Included in Standard+', icon: BarChart3 },
+  { name: 'Digital Report Cards', desc: 'Customizable web, printable, and downloadable PDF institutional report cards.', paidTier: 'Included in Standard+', icon: Award },
+  { name: 'Attendance Management', desc: 'Manual class registers plus live classroom connection-duration attendance logs.', paidTier: 'Included in Basic+', icon: CalendarCheck },
   { name: 'School Fees Management', desc: 'Fee categories, student invoices, verified payments, and offline receipt audit trails.', paidTier: 'Included in Standard+', icon: Wallet },
-  { name: 'Parent Communication', desc: 'Guardian-linked portals for academic progress, attendance alerts, and fee reminders.', paidTier: 'Included in Basic+', icon: MessageSquare },
-  { name: 'Academic Analytics', desc: 'Cross-term averages, pass/fail ratios, and early academic support insights.', paidTier: 'Requires Premium+', icon: Layers },
-  { name: 'Subscription Management', desc: 'Self-service plan tracking, usage allowances, grace periods, and renewal alerts.', paidTier: 'Included for All Institutions', icon: CreditCard },
+  { name: 'Parent Communication', desc: 'Guardian-linked portals for academic progress, attendance alerts, and fee reminders.', paidTier: 'Included in Standard+', icon: MessageSquare },
+  { name: 'Academic Analytics', desc: 'Cross-term averages, pass/fail ratios, and early academic support insights.', paidTier: 'Requires Pro+', icon: Layers },
+  { name: 'Subscription Management', desc: 'Per-student monthly or termly billing with teachers included free and grace periods.', paidTier: 'Included for All Institutions', icon: CreditCard },
 ];
 
 const SOLUTIONS_LIST = [
@@ -65,7 +65,7 @@ const FAQS = [
   { q: 'Can parents monitor their children’s performance?', a: 'Yes. Parents receive dedicated accounts strictly linked to their authorized children to monitor published results, attendance history, announcements, and fee invoices.' },
   { q: 'Can teachers upload learning materials?', a: 'Yes. Teachers can upload PDF, DOC/DOCX, PPT/PPTX, images, audio, and video resources with configurable per-file download permissions.' },
   { q: 'Does EduNexa support live classes?', a: 'Yes. Teachers can schedule live sessions using the school timezone (default Africa/Lagos), moderate microphones and cameras, share screens, record lessons, and track connection-based attendance.' },
-  { q: 'How do subscriptions work?', a: 'Institutions choose Free Trial, Basic, Standard, Premium, or Enterprise plans. Paid features are clearly listed on the Pricing page. Expired plans apply a grace period without deleting historical academic records.' },
+  { q: 'How do subscriptions work?', a: 'Schools subscribe once on behalf of their registered students, with teachers included at no extra cost. Choose Basic (₦500/mo or ₦1,500/term), Standard (₦1,000/mo or ₦3,000/term), Pro (₦5,000/mo or ₦15,000/term), or Premium (₦10,000/mo or ₦30,000/term) per student. Pay monthly or quarterly to align with Nigerian three-month academic terms.' },
   { q: 'Can institutions manage multiple classes?', a: 'Yes. School administrators can create departments, academic sessions, terms, multiple classes, timetables with conflict detection, and course enrollments.' },
   { q: 'How can I contact support?', a: 'Use the Contact Us form for general, sales, or technical enquiries, or submit tracked support tickets directly from inside the School Administrator Dashboard.' },
 ];
@@ -139,7 +139,8 @@ export function PublicSite({
   const [mobileMenu, setMobileMenu] = useState(false);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [plans, setPlans] = useState<PlanItem[]>([]);
-  const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>('monthly');
+  const [billingCycle, setBillingCycle] = useState<'monthly' | 'quarterly'>('monthly');
+  const [estStudents, setEstStudents] = useState<number>(100);
   const [selectedFeature, setSelectedFeature] = useState<(typeof FEATURES_LIST)[0] | null>(null);
   const [selectedPreview, setSelectedPreview] = useState<(typeof DASHBOARD_PREVIEWS)[0] | null>(null);
   const [selectedSolution, setSelectedSolution] = useState<(typeof SOLUTIONS_LIST)[0] | null>(null);
@@ -162,7 +163,9 @@ export function PublicSite({
     adminName: '',
     adminEmail: '',
     adminPassword: '',
-    planId: 'plan_trial',
+    planId: 'plan_basic',
+    billingCycle: 'monthly' as 'monthly' | 'quarterly',
+    studentCount: 100,
     promoCode: '',
   });
   const [regSubmitting, setRegSubmitting] = useState(false);
@@ -751,45 +754,91 @@ export function PublicSite({
         {page === 'pricing' && (
           <section className="py-16">
             <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-              <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
-                <div>
-                  <h1 className="text-4xl font-bold tracking-tight text-slate-900">Transparent Subscription Plans</h1>
-                  <p className="mt-3 text-slate-600 max-w-2xl">Compare exact student, teacher, storage, recording, and AI quotas across packages. Historical academic records are never deleted on expiry.</p>
+              <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+                <div className="max-w-2xl">
+                  <h1 className="text-4xl font-bold tracking-tight text-slate-900">Affordable Per-Student Pricing for Schools</h1>
+                  <p className="mt-3 text-slate-600">
+                    One institutional subscription covers your registered students — with <strong className="text-slate-900">teachers included at no extra charge</strong>. Pay monthly or quarterly to align with Nigeria’s three-month academic terms.
+                  </p>
                 </div>
-                <div className="inline-flex items-center rounded-lg bg-slate-100 p-1">
-                  <button type="button" onClick={() => setBillingCycle('monthly')} className={`px-4 py-1.5 text-xs font-semibold rounded-md ${billingCycle === 'monthly' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}>Monthly</button>
-                  <button type="button" onClick={() => setBillingCycle('annual')} className={`px-4 py-1.5 text-xs font-semibold rounded-md ${billingCycle === 'annual' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}>Annual (Save 17%)</button>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                  <div className="inline-flex items-center rounded-lg bg-slate-100 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setBillingCycle('monthly')}
+                      className={`px-4 py-1.5 text-xs font-semibold rounded-md transition ${billingCycle === 'monthly' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+                    >
+                      Monthly
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBillingCycle('quarterly')}
+                      className={`px-4 py-1.5 text-xs font-semibold rounded-md transition ${billingCycle === 'quarterly' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+                    >
+                      Per Term (3 Months)
+                    </button>
+                  </div>
                 </div>
               </div>
-              <div className="mt-10 grid md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-5">
+
+              {/* 4 Institutional Plan Cards */}
+              <div className="mt-10 grid md:grid-cols-2 xl:grid-cols-4 gap-6">
                 {plans.map((p) => {
-                  const price = billingCycle === 'monthly' ? p.monthly_price : p.annual_price;
-                  const feats = p.feature_configuration || {};
+                  const unitPrice = billingCycle === 'monthly' ? Number(p.monthly_price) : Number(p.term_price || Number(p.monthly_price) * 3);
+                  const features = Array.isArray(p.included_features) ? p.included_features : [];
+                  const isFeatured = p.id === 'plan_pro';
+                  const estTotal = unitPrice * Math.max(1, estStudents || 1);
                   return (
-                    <div key={p.id} className={`rounded-2xl border p-6 flex flex-col ${p.id === 'plan_premium' ? 'border-blue-600 ring-1 ring-blue-600 bg-blue-50/20' : 'border-slate-200 bg-white'}`}>
-                      <h3 className="text-base font-bold text-slate-900">{p.name}</h3>
-                      <p className="mt-1 text-xs text-slate-500 min-h-[36px]">{p.description}</p>
-                      <div className="mt-4 pb-4 border-b border-slate-200">
-                        <p className="text-2xl font-bold text-slate-900 tabular-nums">{price === 0 ? 'Free' : formatCurrency(price, p.currency)}</p>
-                        <p className="text-xs text-slate-500">{price === 0 ? `${p.trial_duration_days}-day evaluation` : `per ${billingCycle === 'monthly' ? 'month' : 'year'}`}</p>
+                    <div
+                      key={p.id}
+                      className={`rounded-2xl border p-6 flex flex-col ${isFeatured ? 'border-blue-600 ring-1 ring-blue-600 bg-blue-50/30 shadow-sm' : 'border-slate-200 bg-white'}`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <h3 className="text-lg font-bold text-slate-900">{p.name}</h3>
+                        {isFeatured && <span className="text-[11px] font-semibold text-blue-700">Most Popular</span>}
                       </div>
-                      <ul className="mt-4 space-y-2 text-xs text-slate-700 flex-1 tabular-nums">
-                        <li>Up to {p.student_limit.toLocaleString()} students</li>
-                        <li>Up to {p.teacher_limit.toLocaleString()} teachers</li>
-                        <li>{Math.round(p.storage_limit / 1024)} GB storage</li>
-                        <li>{p.live_participant_limit} live participants</li>
-                        <li>{p.ai_quota_limit.toLocaleString()} AI requests/mo</li>
-                        <li className="pt-2 flex items-center gap-1.5">
-                          <span className={feats.recordings ? 'text-emerald-700 font-medium' : 'text-slate-400 line-through'}>Lecture recordings</span>
-                        </li>
-                        <li className="flex items-center gap-1.5">
-                          <span className={feats.advanced_analytics ? 'text-emerald-700 font-medium' : 'text-slate-400 line-through'}>Advanced analytics</span>
-                        </li>
+                      <p className="mt-1.5 text-xs text-slate-600 min-h-[40px] leading-relaxed">{p.description}</p>
+                      <div className="mt-5 pb-5 border-b border-slate-200">
+                        <div className="flex items-baseline gap-1.5">
+                          <span className="text-3xl font-bold text-slate-900 tabular-nums">{formatCurrency(unitPrice, p.currency)}</span>
+                          <span className="text-xs font-medium text-slate-500">
+                            / student / {billingCycle === 'monthly' ? 'month' : 'term'}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-xs text-slate-500 tabular-nums">
+                          {billingCycle === 'monthly'
+                            ? `Or ${formatCurrency(Number(p.term_price || Number(p.monthly_price) * 3), p.currency)} per student/term (3 months)`
+                            : `Equivalent to ${formatCurrency(Number(p.monthly_price), p.currency)} per student/month`}
+                        </p>
+                        <p className="mt-2 text-xs font-semibold text-emerald-700">Teachers included free</p>
+                      </div>
+                      <ul className="mt-5 space-y-2.5 text-xs text-slate-700 flex-1">
+                        {features.map((feat) => {
+                          const isHeader = feat.toLowerCase().startsWith('everything in ');
+                          return (
+                            <li key={feat} className={isHeader ? 'font-semibold text-slate-900 pb-0.5' : 'flex items-start gap-2'}>
+                              {!isHeader && <Check className="h-4 w-4 text-blue-600 shrink-0 mt-0.5" />}
+                              <span>{feat}</span>
+                            </li>
+                          );
+                        })}
                       </ul>
+                      <div className="mt-5 pt-4 border-t border-slate-100 text-xs text-slate-600 flex items-center justify-between tabular-nums">
+                        <span>Est. for {Math.max(1, estStudents || 1).toLocaleString()} students</span>
+                        <span className="font-bold text-slate-900">{formatCurrency(estTotal, p.currency)}</span>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => { setRegForm((prev) => ({ ...prev, planId: p.id })); navigate('register'); }}
-                        className={`mt-6 w-full rounded-lg py-2.5 text-xs font-semibold ${p.id === 'plan_premium' ? 'bg-blue-600 text-white hover:bg-blue-700' : 'border border-blue-600 text-blue-600 hover:bg-blue-50'}`}
+                        onClick={() => {
+                          setRegForm((prev) => ({
+                            ...prev,
+                            planId: p.id,
+                            billingCycle,
+                            studentCount: Math.max(1, estStudents || 1),
+                          }));
+                          navigate('register');
+                        }}
+                        className={`mt-4 w-full rounded-lg py-2.5 text-xs font-semibold transition ${isFeatured ? 'bg-blue-600 text-white hover:bg-blue-700' : 'border border-blue-600 text-blue-600 hover:bg-blue-50'}`}
                       >
                         Choose {p.name}
                       </button>
@@ -797,7 +846,67 @@ export function PublicSite({
                   );
                 })}
               </div>
-              <p className="mt-6 text-xs text-slate-500">Launch promo codes available at onboarding: <span className="font-mono font-semibold text-slate-700">WELCOME20</span> (20% off Standard) · <span className="font-mono font-semibold text-slate-700">ANNUAL50K</span> (₦50,000 off Premium).</p>
+
+              {/* Interactive Estimator + Promo Note */}
+              <div className="mt-8 rounded-2xl border border-slate-200 bg-slate-50 p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">Estimate Your School’s Cost</h2>
+                  <p className="mt-1 text-xs text-slate-600">
+                    Adjust your registered student count to preview {billingCycle === 'monthly' ? 'monthly' : 'quarterly termly (3-month)'} totals across all four tiers. Teachers are always included free.
+                  </p>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  <label htmlFor="est-students" className="text-xs font-semibold text-slate-700">Students:</label>
+                  <input
+                    id="est-students"
+                    type="number"
+                    min={1}
+                    max={50000}
+                    value={estStudents}
+                    onChange={(e) => setEstStudents(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-28 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-900 tabular-nums focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                  />
+                </div>
+              </div>
+              <p className="mt-4 text-xs text-slate-500">
+                Promo codes available at onboarding: <span className="font-mono font-semibold text-slate-700">WELCOME20</span> (20% off Standard) · <span className="font-mono font-semibold text-slate-700">TERMLY10</span> (10% off Premium). Historical academic records are never deleted on expiry.
+              </p>
+
+              {/* How the Subscription Works */}
+              <div className="mt-16 grid lg:grid-cols-3 gap-8 items-start">
+                <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-white p-8">
+                  <h2 className="text-2xl font-bold tracking-tight text-slate-900">How the Institutional Subscription Works</h2>
+                  <p className="mt-2 text-sm text-slate-600">One unified school subscription covering your registered students, with teachers included.</p>
+                  <div className="mt-6 grid sm:grid-cols-2 gap-4">
+                    {[
+                      'The school registers and subscribes to EduNexa.',
+                      'The school administrator creates and manages student and teacher accounts.',
+                      'Teachers receive access through the institution without separate subscription payments.',
+                      'Students access the learning tools included in the school’s package.',
+                      'Parents receive access to monitor their children’s academic progress.',
+                      'The institution renews monthly or at the beginning of each three-month academic term.',
+                    ].map((step, i) => (
+                      <div key={step} className="flex items-start gap-3">
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-50 text-xs font-bold text-blue-700">{i + 1}</span>
+                        <p className="text-xs text-slate-700 leading-relaxed">{step}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="rounded-2xl bg-blue-600 p-8 text-white">
+                  <h2 className="text-xl font-bold">Built Beyond Conventional School Software</h2>
+                  <p className="mt-3 text-sm text-blue-100 leading-relaxed">
+                    EduNexa integrates artificial intelligence directly into school administration, teaching, examinations, and students’ everyday learning — making smart digital education affordable and accessible to Nigerian schools.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => navigate('register')}
+                    className="mt-6 inline-flex items-center gap-2 rounded-lg bg-white px-5 py-2.5 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+                  >
+                    Register Your School <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
             </div>
           </section>
         )}
@@ -945,18 +1054,62 @@ export function PublicSite({
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">Subscription Plan</label>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Subscription Plan (Teachers Included Free)</label>
                         <select value={regForm.planId} onChange={(e) => setRegForm({ ...regForm, planId: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
-                          {(plans.length ? plans : [{ id: 'plan_trial', name: 'Free Trial', monthly_price: 0 }]).map((p) => (
-                            <option key={p.id} value={p.id}>{p.name} ({p.monthly_price === 0 ? '14-Day Free Trial' : formatCurrency(p.monthly_price) + '/mo'})</option>
+                          {(plans.length ? plans : [{ id: 'plan_basic', name: 'Basic', monthly_price: 500, term_price: 1500 }]).map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} ({formatCurrency(Number(p.monthly_price))}/student/mo · {formatCurrency(Number(p.term_price || Number(p.monthly_price) * 3))}/term)
+                            </option>
                           ))}
                         </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Billing Cycle</label>
+                        <select
+                          value={regForm.billingCycle}
+                          onChange={(e) => setRegForm({ ...regForm, billingCycle: e.target.value as 'monthly' | 'quarterly' })}
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                        >
+                          <option value="monthly">Monthly</option>
+                          <option value="quarterly">Quarterly / Academic Term (3 Months)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Registered Students *</label>
+                        <input
+                          required
+                          type="number"
+                          min={1}
+                          max={50000}
+                          value={regForm.studentCount}
+                          onChange={(e) => setRegForm({ ...regForm, studentCount: Math.max(1, Number(e.target.value) || 1) })}
+                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
+                        />
                       </div>
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1">Promo Code (optional)</label>
                         <input type="text" value={regForm.promoCode} onChange={(e) => setRegForm({ ...regForm, promoCode: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase" placeholder="WELCOME20" />
                       </div>
                     </div>
+                    {(() => {
+                      const activePlan = plans.find((p) => p.id === regForm.planId) || plans[0];
+                      const unit = activePlan
+                        ? regForm.billingCycle === 'quarterly'
+                          ? Number(activePlan.term_price || Number(activePlan.monthly_price) * 3)
+                          : Number(activePlan.monthly_price)
+                        : regForm.billingCycle === 'quarterly'
+                          ? 1500
+                          : 500;
+                      const est = unit * Math.max(1, regForm.studentCount || 1);
+                      return (
+                        <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                          <span className="text-blue-900">
+                            Estimated {regForm.billingCycle === 'quarterly' ? 'termly (3-month)' : 'monthly'} total for <strong>{Math.max(1, regForm.studentCount || 1).toLocaleString()} students</strong> × {formatCurrency(unit)} · Teachers included free
+                          </span>
+                          <span className="text-sm font-bold text-blue-700 tabular-nums">{formatCurrency(est)}</span>
+                        </div>
+                      );
+                    })()}
                     <button type="submit" disabled={regSubmitting} className="w-full rounded-lg bg-blue-600 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60">
                       {regSubmitting ? 'Creating Institution Workspace...' : 'Submit Institution Registration'}
                     </button>
