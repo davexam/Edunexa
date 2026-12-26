@@ -1,18 +1,57 @@
-import { DatabaseSync } from 'node:sqlite';
+import { createClient, type Client, type InValue } from '@libsql/client';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+const remoteUrl = (process.env.TURSO_DATABASE_URL || '').trim();
+export const isRemoteDb = Boolean(remoteUrl);
+
+let dbUrl: string;
+if (isRemoteDb) {
+  dbUrl = remoteUrl;
+} else {
+  const DATA_DIR = path.resolve(process.cwd(), 'data');
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  dbUrl = `file:${path.join(DATA_DIR, 'edunexa.sqlite')}`;
 }
 
-const DB_PATH = path.join(DATA_DIR, 'edunexa.sqlite');
-export const db = new DatabaseSync(DB_PATH);
+export const libsql: Client = createClient({
+  url: dbUrl,
+  authToken: isRemoteDb ? (process.env.TURSO_AUTH_TOKEN || '').trim() || undefined : undefined,
+});
 
-db.exec('PRAGMA foreign_keys = ON;');
-db.exec('PRAGMA journal_mode = WAL;');
+function normalizeArgs(rawArgs: unknown[]): InValue[] {
+  return rawArgs.map((a) => {
+    if (a === undefined) return null;
+    if (typeof a === 'boolean') return a ? 1 : 0;
+    return a as InValue;
+  });
+}
+
+export const db = {
+  async exec(sql: string): Promise<void> {
+    await libsql.executeMultiple(sql);
+  },
+  prepare(sql: string) {
+    return {
+      async get<T = Record<string, unknown>>(...args: unknown[]): Promise<T | undefined> {
+        const res = await libsql.execute({ sql, args: normalizeArgs(args) });
+        if (!res.rows.length) return undefined;
+        return { ...res.rows[0] } as T;
+      },
+      async all<T = Record<string, unknown>>(...args: unknown[]): Promise<T[]> {
+        const res = await libsql.execute({ sql, args: normalizeArgs(args) });
+        return res.rows.map((r) => ({ ...r }) as T);
+      },
+      async run(...args: unknown[]): Promise<{ changes: number; lastInsertRowid: bigint | number | undefined }> {
+        const res = await libsql.execute({ sql, args: normalizeArgs(args) });
+        return { changes: res.rowsAffected, lastInsertRowid: res.lastInsertRowid };
+      },
+    };
+  },
+};
 
 export function newId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(8).toString('hex')}`;
@@ -34,8 +73,9 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
-export function initSchema(): void {
-  db.exec(`
+export async function initSchema(): Promise<void> {
+  await db.exec(`
+    PRAGMA foreign_keys = ON;
     -- Core Tenancy & Subscription Tables
     CREATE TABLE IF NOT EXISTS subscription_plans (
       id TEXT PRIMARY KEY,
@@ -389,6 +429,7 @@ export function initSchema(): void {
       live_class_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
       joined_at TEXT NOT NULL,
+      last_seen_at TEXT,
       left_at TEXT,
       rejoin_count INTEGER NOT NULL DEFAULT 0,
       connection_status TEXT NOT NULL DEFAULT 'connected',
@@ -906,11 +947,17 @@ export function initSchema(): void {
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
   `);
+  // Safe additive migration for pre-existing local SQLite databases
+  try {
+    await db.prepare('ALTER TABLE live_class_participants ADD COLUMN last_seen_at TEXT').run();
+  } catch {
+    // Column already exists
+  }
 }
 
-export function seedIfEmpty(): void {
-  const existing = db.prepare('SELECT COUNT(*) as c FROM schools').get() as { c: number };
-  if (existing.c > 0) return;
+export async function seedIfEmpty(): Promise<void> {
+  const existing = (await db.prepare('SELECT COUNT(*) as c FROM schools').get()) as { c: number } | undefined;
+  if ((existing?.c ?? 0) > 0) return;
 
   // Plans
   const plans = [
@@ -1010,7 +1057,7 @@ export function seedIfEmpty(): void {
     VALUES (?, ?, ?, ?, ?, 'NGN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
   `);
   for (const p of plans) {
-    insertPlan.run(p.id, p.name, p.description, p.monthly_price, p.annual_price, p.student_limit, p.teacher_limit, p.admin_limit, p.storage_limit, p.live_class_limit, p.live_participant_limit, p.recording_allowance_mb, p.assessment_allowance, p.ai_quota_limit, p.trial_duration_days, p.feature_configuration);
+    await insertPlan.run(p.id, p.name, p.description, p.monthly_price, p.annual_price, p.student_limit, p.teacher_limit, p.admin_limit, p.storage_limit, p.live_class_limit, p.live_participant_limit, p.recording_allowance_mb, p.assessment_allowance, p.ai_quota_limit, p.trial_duration_days, p.feature_configuration);
   }
 
   // Admin roles
@@ -1022,10 +1069,10 @@ export function seedIfEmpty(): void {
     ['ar_academic', 'Academic Administrator', 'Platform academic templates and feature configuration.', JSON.stringify(['academic_oversight', 'features'])],
   ];
   const insertAdminRole = db.prepare('INSERT INTO admin_roles (id, role_name, description, permissions) VALUES (?, ?, ?, ?)');
-  for (const ar of adminRoles) insertAdminRole.run(ar[0], ar[1], ar[2], ar[3]);
+  for (const ar of adminRoles) await insertAdminRole.run(ar[0], ar[1], ar[2], ar[3]);
 
   // Two isolated schools
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO schools (id, school_name, school_logo, institution_type, email, phone, address, state, country, timezone, currency, status)
     VALUES
       ('sch_apex', 'Apex Scholars Academy', '', 'Secondary School', 'admin@apexscholars.edu', '+234 803 555 0142', '14 Admiralty Way, Lekki Phase 1', 'Lagos', 'Nigeria', 'Africa/Lagos', 'NGN', 'active'),
@@ -1033,7 +1080,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Subscriptions
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO subscriptions (id, school_id, plan_id, billing_cycle, start_date, expiry_date, renewal_date, payment_status, subscription_status, price_locked)
     VALUES
       ('sub_apex', 'sch_apex', 'plan_premium', 'annual', '2026-01-15', '2027-01-15', '2027-01-15', 'paid', 'active', 1800000),
@@ -1041,7 +1088,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // AI usage limits
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO ai_usage_limits (id, school_id, subscription_plan_id, usage_limit, usage_consumed, reset_date)
     VALUES
       ('ail_apex', 'sch_apex', 'plan_premium', 2500, 142, '2027-01-01'),
@@ -1055,31 +1102,31 @@ export function seedIfEmpty(): void {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, datetime('now', '-2 hours'))
   `);
 
-  insertUser.run('usr_global', null, 'Adaeze Okonkwo', 'global@edunexa.edu', demoPw, '+234 800 100 0001', 'global_admin', 'ar_super', 'ENX-GA-001', 'Platform Operations', null, 'Super Administrator', 1, '482910');
-  insertUser.run('usr_sadmin', 'sch_apex', 'Dr. Babatunde Adeyemi', 'admin@apexscholars.edu', demoPw, '+234 803 555 0142', 'school_admin', null, 'APX-ADM-01', 'Administration', null, 'Principal', 0, '');
-  insertUser.run('usr_teacher1', 'sch_apex', 'Mrs. Chidinma Eze', 'teacher@apexscholars.edu', demoPw, '+234 803 555 0111', 'teacher', null, 'APX-STF-014', 'Commercial & Sciences', null, 'Senior Educator', 0, '');
-  insertUser.run('usr_teacher2', 'sch_apex', 'Mr. Emeka Nwosu', 'emeka@apexscholars.edu', demoPw, '+234 803 555 0112', 'teacher', null, 'APX-STF-019', 'Mathematics & ICT', null, 'Head of STEM', 0, '');
-  insertUser.run('usr_student1', 'sch_apex', 'Toluwani Ogunleye', 'student@apexscholars.edu', demoPw, '+234 803 555 0201', 'student', null, 'APX-2026-042', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
-  insertUser.run('usr_student2', 'sch_apex', 'Zainab Ibrahim', 'zainab@apexscholars.edu', demoPw, '+234 803 555 0202', 'student', null, 'APX-2026-043', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
-  insertUser.run('usr_student3', 'sch_apex', 'David Okafor', 'david@apexscholars.edu', demoPw, '+234 803 555 0203', 'student', null, 'APX-2026-044', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
-  insertUser.run('usr_parent1', 'sch_apex', 'Engr. Folake Ogunleye', 'parent@apexscholars.edu', demoPw, '+234 803 555 0301', 'parent', null, 'APX-PAR-042', '', null, 'Guardian', 0, '');
+  await insertUser.run('usr_global', null, 'Adaeze Okonkwo', 'global@edunexa.edu', demoPw, '+234 800 100 0001', 'global_admin', 'ar_super', 'ENX-GA-001', 'Platform Operations', null, 'Super Administrator', 1, '482910');
+  await insertUser.run('usr_sadmin', 'sch_apex', 'Dr. Babatunde Adeyemi', 'admin@apexscholars.edu', demoPw, '+234 803 555 0142', 'school_admin', null, 'APX-ADM-01', 'Administration', null, 'Principal', 0, '');
+  await insertUser.run('usr_teacher1', 'sch_apex', 'Mrs. Chidinma Eze', 'teacher@apexscholars.edu', demoPw, '+234 803 555 0111', 'teacher', null, 'APX-STF-014', 'Commercial & Sciences', null, 'Senior Educator', 0, '');
+  await insertUser.run('usr_teacher2', 'sch_apex', 'Mr. Emeka Nwosu', 'emeka@apexscholars.edu', demoPw, '+234 803 555 0112', 'teacher', null, 'APX-STF-019', 'Mathematics & ICT', null, 'Head of STEM', 0, '');
+  await insertUser.run('usr_student1', 'sch_apex', 'Toluwani Ogunleye', 'student@apexscholars.edu', demoPw, '+234 803 555 0201', 'student', null, 'APX-2026-042', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
+  await insertUser.run('usr_student2', 'sch_apex', 'Zainab Ibrahim', 'zainab@apexscholars.edu', demoPw, '+234 803 555 0202', 'student', null, 'APX-2026-043', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
+  await insertUser.run('usr_student3', 'sch_apex', 'David Okafor', 'david@apexscholars.edu', demoPw, '+234 803 555 0203', 'student', null, 'APX-2026-044', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
+  await insertUser.run('usr_parent1', 'sch_apex', 'Engr. Folake Ogunleye', 'parent@apexscholars.edu', demoPw, '+234 803 555 0301', 'parent', null, 'APX-PAR-042', '', null, 'Guardian', 0, '');
 
   // Second school users (tenant isolation check)
-  insertUser.run('usr_m_admin', 'sch_meridian', 'Mr. Kunle Balogun', 'hello@meridiantutors.edu', demoPw, '+234 809 555 0198', 'school_admin', null, 'MER-ADM-01', 'Management', null, 'Centre Director', 0, '');
-  insertUser.run('usr_m_student', 'sch_meridian', 'Sade Alabi', 'sade@meridiantutors.edu', demoPw, '+234 809 555 0210', 'student', null, 'MER-2026-009', 'JAMB Prep', null, 'Candidate', 0, '');
+  await insertUser.run('usr_m_admin', 'sch_meridian', 'Mr. Kunle Balogun', 'hello@meridiantutors.edu', demoPw, '+234 809 555 0198', 'school_admin', null, 'MER-ADM-01', 'Management', null, 'Centre Director', 0, '');
+  await insertUser.run('usr_m_student', 'sch_meridian', 'Sade Alabi', 'sade@meridiantutors.edu', demoPw, '+234 809 555 0210', 'student', null, 'MER-2026-009', 'JAMB Prep', null, 'Candidate', 0, '');
 
   // Parent-student link
-  db.prepare(`INSERT INTO parent_student_links (id, school_id, parent_id, student_id, relationship) VALUES ('psl_1', 'sch_apex', 'usr_parent1', 'usr_student1', 'Mother')`).run();
+  await db.prepare(`INSERT INTO parent_student_links (id, school_id, parent_id, student_id, relationship) VALUES ('psl_1', 'sch_apex', 'usr_parent1', 'usr_student1', 'Mother')`).run();
 
   // Academic sessions & terms
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO academic_sessions (id, school_id, name, start_date, end_date, is_active, status)
     VALUES
       ('ses_apex_26', 'sch_apex', '2026/2027', '2026-09-14', '2027-07-23', 1, 'active'),
       ('ses_mer_26', 'sch_meridian', '2026/2027', '2026-09-01', '2027-06-30', 1, 'active')
   `).run();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO terms (id, school_id, academic_session_id, name, start_date, end_date, is_active, next_term_begins)
     VALUES
       ('trm_1', 'sch_apex', 'ses_apex_26', 'First Term', '2026-09-14', '2026-12-18', 1, '2027-01-11'),
@@ -1087,14 +1134,14 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Departments & Classes
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO departments (id, school_id, name, hod_user_id, status)
     VALUES
       ('dep_comm', 'sch_apex', 'Commercial & Sciences', 'usr_teacher1', 'active'),
       ('dep_stem', 'sch_apex', 'Mathematics & ICT', 'usr_teacher2', 'active')
   `).run();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO classes (id, school_id, department_id, academic_session_id, name, code, class_teacher_id, status)
     VALUES
       ('cls_ss2a', 'sch_apex', 'dep_comm', 'ses_apex_26', 'SS2 Gold', 'SS2-G', 'usr_teacher1', 'active'),
@@ -1102,7 +1149,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Courses
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO courses (id, school_id, department_id, class_id, academic_session_id, teacher_id, title, code, description, syllabus, thumbnail_url, status)
     VALUES
       ('crs_acc', 'sch_apex', 'dep_comm', 'cls_ss2a', 'ses_apex_26', 'usr_teacher1', 'Financial Accounting', 'ACC-201', 'Double-entry bookkeeping, trial balance, depreciation, and final financial statements.', 'Week 1: Purpose of Accounting\nWeek 2: Double Entry & Ledgers\nWeek 3: Trial Balance Errors\nWeek 4: Depreciation Methods\nWeek 5: Profit & Loss Statements', '/src/assets/images/course_financial_accounting_1797934100710.jpg', 'active'),
@@ -1112,7 +1159,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Enrollments
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO course_enrollments (id, school_id, course_id, student_id, progress_percent, last_lesson_id)
     VALUES
       ('enr_1', 'sch_apex', 'crs_acc', 'usr_student1', 68, 'les_2'),
@@ -1125,7 +1172,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Lessons
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO lessons (id, school_id, course_id, topic_name, title, content, duration_seconds, sort_order, is_published)
     VALUES
       ('les_1', 'sch_apex', 'crs_acc', 'Foundations', 'Purpose & Users of Financial Accounting', 'Learn how accounting records business events, supports financial decision-making, and provides stewardship accountability.', 1800, 1, 1),
@@ -1136,7 +1183,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Learning Materials
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO learning_materials (id, school_id, course_id, uploaded_by, title, description, file_type, file_size_kb, file_url, allow_download, moderation_status)
     VALUES
       ('mat_1', 'sch_apex', 'crs_acc', 'usr_teacher1', 'Trial Balance Practice Workbook', 'Comprehensive PDF workbook with 15 worked ledger exercises and solutions.', 'PDF', 1840, '#material-workbook-acc-201', 1, 'approved'),
@@ -1146,7 +1193,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Lecture Progress
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO lecture_progress (id, school_id, user_id, lesson_id, recording_id, last_position_seconds, duration_seconds, completed)
     VALUES
       ('lp_1', 'sch_apex', 'usr_student1', 'les_1', NULL, 1800, 1800, 1),
@@ -1162,7 +1209,7 @@ export function seedIfEmpty(): void {
   const startedAgo = new Date(now.getTime() - 15 * 60_000).toISOString();
   const endsSoon = new Date(now.getTime() + 45 * 60_000).toISOString();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO live_classes (id, school_id, course_id, class_id, teacher_id, title, description, scheduled_start, scheduled_end, actual_start, status, recording_enabled, is_recording, timezone)
     VALUES
       ('lc_live1', 'sch_apex', 'crs_acc', 'cls_ss2a', 'usr_teacher1', 'Live Clinic: Trial Balance & Suspense Accounts', 'Interactive problem-solving session covering debit/credit reconciliation.', ?, ?, ?, 'live', 1, 1, 'Africa/Lagos'),
@@ -1171,7 +1218,7 @@ export function seedIfEmpty(): void {
   `).run(startedAgo, endsSoon, startedAgo, inTwoHours, inThreeHours, tomorrow, tomorrowEnd);
 
   // Live Class Recordings
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO live_class_recordings (id, school_id, live_class_id, course_id, teacher_id, title, storage_url, duration, processing_status, access_permission, allow_download, is_published, size_mb)
     VALUES
       ('rec_1', 'sch_apex', 'lc_live1', 'crs_acc', 'usr_teacher1', 'Double-Entry Bookkeeping Fundamentals (Recorded)', '#recording-acc-101', 2640, 'ready', 'enrolled', 1, 1, 245.5),
@@ -1180,7 +1227,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Chat Rooms & Messages
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO chat_rooms (id, school_id, room_name, room_type, course_id, class_id, live_class_id, created_by)
     VALUES
       ('rm_lc1', 'sch_apex', 'Trial Balance Live Clinic Chat', 'live_class', 'crs_acc', 'cls_ss2a', 'lc_live1', 'usr_teacher1'),
@@ -1189,7 +1236,7 @@ export function seedIfEmpty(): void {
       ('rm_dm1', 'sch_apex', 'Toluwani & Mrs. Eze', 'teacher_student', 'crs_acc', 'cls_ss2a', NULL, 'usr_teacher1')
   `).run();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO chat_room_members (id, room_id, user_id, role)
     VALUES
       ('crm_1', 'rm_lc1', 'usr_teacher1', 'moderator'),
@@ -1206,7 +1253,7 @@ export function seedIfEmpty(): void {
       ('crm_12', 'rm_dm1', 'usr_student1', 'member')
   `).run();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO chat_messages (id, room_id, sender_id, message, is_announcement)
     VALUES
       ('msg_1', 'rm_lc1', 'usr_teacher1', 'Welcome to our Trial Balance clinic! Keep your ledgers open and raise your hand if you have a question.', 1),
@@ -1215,7 +1262,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Timetable
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO timetable_entries (id, school_id, class_id, course_id, teacher_id, day_of_week, start_time, end_time, location, status)
     VALUES
       ('tt_1', 'sch_apex', 'cls_ss2a', 'crs_acc', 'usr_teacher1', 'Monday', '08:30', '09:30', 'Live Classroom A', 'published'),
@@ -1229,14 +1276,15 @@ export function seedIfEmpty(): void {
   // Attendance
   const dates = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'];
   const insertAtt = db.prepare(`INSERT INTO attendance_records (id, school_id, class_id, course_id, student_id, recorded_by, attendance_date, status, source) VALUES (?, 'sch_apex', 'cls_ss2a', 'crs_acc', ?, 'usr_teacher1', ?, ?, 'manual')`);
-  dates.forEach((d, idx) => {
-    insertAtt.run(`att_s1_${idx}`, 'usr_student1', d, idx === 3 ? 'late' : 'present');
-    insertAtt.run(`att_s2_${idx}`, 'usr_student2', d, 'present');
-    insertAtt.run(`att_s3_${idx}`, 'usr_student3', d, idx === 2 ? 'absent' : 'present');
-  });
+  for (let idx = 0; idx < dates.length; idx++) {
+    const d = dates[idx];
+    await insertAtt.run(`att_s1_${idx}`, 'usr_student1', d, idx === 3 ? 'late' : 'present');
+    await insertAtt.run(`att_s2_${idx}`, 'usr_student2', d, 'present');
+    await insertAtt.run(`att_s3_${idx}`, 'usr_student3', d, idx === 2 ? 'absent' : 'present');
+  }
 
   // Announcements
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO announcements (id, school_id, author_id, course_id, title, body, audience, status)
     VALUES
       ('ann_1', 'sch_apex', 'usr_sadmin', NULL, 'First Term Examination Timetable Released', 'First Term examinations begin on December 28, 2026. All students should verify their timetable and settle outstanding laboratory fees.', 'all', 'published'),
@@ -1244,7 +1292,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Grading Policy (weightings sum strictly to 100%)
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO grading_policies (id, school_id, academic_session_id, name, grading_scale, assessment_weightings, pass_mark, rounding_rule, is_active)
     VALUES
       ('gp_apex', 'sch_apex', 'ses_apex_26', 'Standard WAEC-Aligned Policy',
@@ -1264,7 +1312,7 @@ export function seedIfEmpty(): void {
   const windowStart = new Date(now.getTime() - 24 * 3600_000).toISOString();
   const windowEnd = new Date(now.getTime() + 7 * 24 * 3600_000).toISOString();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO assessments (id, school_id, academic_session_id, term_id, class_id, course_id, teacher_id, title, assessment_type, description, instructions, total_marks, pass_mark, start_time, end_time, duration_minutes, randomize_questions, allow_multiple_attempts, show_results_immediately, allow_review_after_submit, status)
     VALUES
       ('asm_ca1', 'sch_apex', 'ses_apex_26', 'trm_1', 'cls_ss2a', 'crs_acc', 'usr_teacher1', 'Financial Accounting CA Test 1', 'class_test', 'Timed objective and short-answer assessment on double entry, trial balance, and depreciation.', 'Read every question carefully. Your answers auto-save continuously and submit automatically when the server timer expires.', 20, 10, ?, ?, 20, 0, 1, 1, 1, 'active'),
@@ -1276,29 +1324,29 @@ export function seedIfEmpty(): void {
     VALUES (?, 'sch_apex', ?, ?, ?, 'SS2', ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  insertQ.run('q_1', 'asm_ca1', 'Financial Accounting', 'Double Entry', 'Which side of a ledger account records an increase in an asset?', 'mcq', 4, JSON.stringify(['Debit side', 'Credit side', 'Journal folio', 'Suspense side']), 'Debit side', 'Assets carry normal debit balances, so increases are debited.', 'easy', 1);
-  insertQ.run('q_2', 'asm_ca1', 'Financial Accounting', 'Trial Balance', 'A trial balance that agrees guarantees that zero accounting errors occurred.', 'true_false', 4, JSON.stringify(['True', 'False']), 'False', 'Errors of omission, commission, and compensating errors still allow a trial balance to agree.', 'easy', 1);
-  insertQ.run('q_3', 'asm_ca1', 'Financial Accounting', 'Depreciation', 'Select ALL methods used to calculate asset depreciation.', 'multiple_select', 4, JSON.stringify(['Straight-line method', 'Reducing balance method', 'LIFO inventory method', 'Sum-of-the-years-digits']), JSON.stringify(['Straight-line method', 'Reducing balance method', 'Sum-of-the-years-digits']), 'LIFO is an inventory valuation method, not a depreciation method.', 'medium', 1);
-  insertQ.run('q_4', 'asm_ca1', 'Financial Accounting', 'Financial Statements', 'The accounting equation is Assets = ______ + Equity.', 'fill_blank', 4, JSON.stringify([]), 'Liabilities', "Assets equal Liabilities plus Owner's Equity.", 'easy', 1);
-  insertQ.run('q_5', 'asm_ca1', 'Financial Accounting', 'Foundations', 'Explain the purpose of financial accounting for business decision-making.', 'essay', 4, JSON.stringify([]), '', 'Award marks for recording transactions, stewardship, profitability tracking, and supporting stakeholder decision-making.', 'medium', 1);
+  await insertQ.run('q_1', 'asm_ca1', 'Financial Accounting', 'Double Entry', 'Which side of a ledger account records an increase in an asset?', 'mcq', 4, JSON.stringify(['Debit side', 'Credit side', 'Journal folio', 'Suspense side']), 'Debit side', 'Assets carry normal debit balances, so increases are debited.', 'easy', 1);
+  await insertQ.run('q_2', 'asm_ca1', 'Financial Accounting', 'Trial Balance', 'A trial balance that agrees guarantees that zero accounting errors occurred.', 'true_false', 4, JSON.stringify(['True', 'False']), 'False', 'Errors of omission, commission, and compensating errors still allow a trial balance to agree.', 'easy', 1);
+  await insertQ.run('q_3', 'asm_ca1', 'Financial Accounting', 'Depreciation', 'Select ALL methods used to calculate asset depreciation.', 'multiple_select', 4, JSON.stringify(['Straight-line method', 'Reducing balance method', 'LIFO inventory method', 'Sum-of-the-years-digits']), JSON.stringify(['Straight-line method', 'Reducing balance method', 'Sum-of-the-years-digits']), 'LIFO is an inventory valuation method, not a depreciation method.', 'medium', 1);
+  await insertQ.run('q_4', 'asm_ca1', 'Financial Accounting', 'Financial Statements', 'The accounting equation is Assets = ______ + Equity.', 'fill_blank', 4, JSON.stringify([]), 'Liabilities', "Assets equal Liabilities plus Owner's Equity.", 'easy', 1);
+  await insertQ.run('q_5', 'asm_ca1', 'Financial Accounting', 'Foundations', 'Explain the purpose of financial accounting for business decision-making.', 'essay', 4, JSON.stringify([]), '', 'Award marks for recording transactions, stewardship, profitability tracking, and supporting stakeholder decision-making.', 'medium', 1);
 
-  insertQ.run('q_6', 'asm_exam1', 'Further Mathematics', 'Calculus', 'What is the derivative of f(x) = 3x² + 5x - 7?', 'mcq', 10, JSON.stringify(['6x + 5', '3x + 5', '6x - 7', '3x² + 5']), '6x + 5', 'Apply the power rule term by term.', 'easy', 1);
-  insertQ.run('q_7', 'asm_exam1', 'Further Mathematics', 'Quadratics', 'Match each discriminant condition with its root nature.', 'matching', 10, JSON.stringify({ left: ['b² - 4ac > 0', 'b² - 4ac = 0', 'b² - 4ac < 0'], right: ['Two distinct real roots', 'Repeated real root', 'Complex conjugate roots'] }), JSON.stringify({ 'b² - 4ac > 0': 'Two distinct real roots', 'b² - 4ac = 0': 'Repeated real root', 'b² - 4ac < 0': 'Complex conjugate roots' }), 'Standard quadratic discriminant classification.', 'medium', 1);
-  insertQ.run('q_8', 'asm_exam1', 'Further Mathematics', 'Algebra', 'State briefly what a stationary point on a curve represents.', 'short_answer', 15, JSON.stringify([]), 'Where the first derivative equals zero', 'At a stationary point dy/dx = 0.', 'medium', 1);
-  insertQ.run('q_9', 'asm_exam1', 'Further Mathematics', 'Calculus', 'Upload your worked solution sheet showing the curve sketch and turning points.', 'file_upload', 15, JSON.stringify([]), '', 'Check gradient sign changes and intercepts.', 'hard', 1);
+  await insertQ.run('q_6', 'asm_exam1', 'Further Mathematics', 'Calculus', 'What is the derivative of f(x) = 3x² + 5x - 7?', 'mcq', 10, JSON.stringify(['6x + 5', '3x + 5', '6x - 7', '3x² + 5']), '6x + 5', 'Apply the power rule term by term.', 'easy', 1);
+  await insertQ.run('q_7', 'asm_exam1', 'Further Mathematics', 'Quadratics', 'Match each discriminant condition with its root nature.', 'matching', 10, JSON.stringify({ left: ['b² - 4ac > 0', 'b² - 4ac = 0', 'b² - 4ac < 0'], right: ['Two distinct real roots', 'Repeated real root', 'Complex conjugate roots'] }), JSON.stringify({ 'b² - 4ac > 0': 'Two distinct real roots', 'b² - 4ac = 0': 'Repeated real root', 'b² - 4ac < 0': 'Complex conjugate roots' }), 'Standard quadratic discriminant classification.', 'medium', 1);
+  await insertQ.run('q_8', 'asm_exam1', 'Further Mathematics', 'Algebra', 'State briefly what a stationary point on a curve represents.', 'short_answer', 15, JSON.stringify([]), 'Where the first derivative equals zero', 'At a stationary point dy/dx = 0.', 'medium', 1);
+  await insertQ.run('q_9', 'asm_exam1', 'Further Mathematics', 'Calculus', 'Upload your worked solution sheet showing the curve sketch and turning points.', 'file_upload', 15, JSON.stringify([]), '', 'Check gradient sign changes and intercepts.', 'hard', 1);
 
   // Assignments & Submissions
   const deadlineNextWeek = new Date(now.getTime() + 5 * 24 * 3600_000).toISOString();
   const deadlineYesterday = new Date(now.getTime() - 24 * 3600_000).toISOString();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO assignments (id, school_id, course_id, class_id, teacher_id, title, instructions, accepted_formats, opening_date, deadline, total_marks, allow_late_submission, allow_resubmission, status)
     VALUES
       ('asg_1', 'sch_apex', 'crs_acc', 'cls_ss2a', 'usr_teacher1', 'Depreciation Schedule Case Study', 'Prepare a 4-year depreciation schedule for a delivery van costing ₦8,500,000 with salvage value ₦500,000 using both straight-line and reducing balance methods.', 'PDF,DOCX,TXT', '2026-12-10T08:00:00Z', ?, 20, 1, 1, 'published'),
       ('asg_2', 'sch_apex', 'crs_csc', 'cls_ss2a', 'usr_teacher2', 'Multi-Tenant Schema Normalization Report', 'Explain why every table in a school SaaS database requires school_id scoping and draw the core relationships.', 'PDF,DOCX', '2026-12-08T08:00:00Z', ?, 25, 1, 1, 'published')
   `).run(deadlineNextWeek, deadlineYesterday);
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO assignment_submissions (id, assignment_id, student_id, submission_text, attachment_name, status, marks_awarded, feedback)
     VALUES
       ('subm_1', 'asg_1', 'usr_student2', 'Annual straight-line depreciation is (8,500,000 - 500,000) / 4 = ₦2,000,000 per year. Year 4 NBV equals ₦500,000.', 'zainab_depreciation.pdf', 'submitted', NULL, ''),
@@ -1306,7 +1354,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Student Results across workflow states
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO student_results (id, school_id, student_id, class_id, subject_id, academic_session_id, term_id, assignment_score, test_score, midterm_score, exam_score, total_score, grade, remarks, teacher_comment, status, approved_by, published_at)
     VALUES
       ('res_1', 'sch_apex', 'usr_student1', 'cls_ss2a', 'crs_acc', 'ses_apex_26', 'trm_1', 9, 17, 16, 41, 83, 'A', 'Excellent', 'Strong grasp of double entry and trial balance reconciliation.', 'published', 'usr_sadmin', '2026-12-18T12:00:00Z'),
@@ -1317,21 +1365,21 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Report Card
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO report_cards (id, school_id, student_id, academic_session_id, term_id, average_score, overall_grade, attendance_summary, teacher_comment, principal_comment, status)
     VALUES
       ('rc_1', 'sch_apex', 'usr_student1', 'ses_apex_26', 'trm_1', 81.0, 'A', '4/5 Present · 1 Late · 0 Absent (100% Attended)', 'Toluwani demonstrates strong analytical consistency across all three core subjects.', 'Commendable first term performance. Keep up the discipline.', 'published')
   `).run();
 
   // Fees & Payments
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO fee_categories (id, school_id, name, amount, due_date)
     VALUES
       ('fc_tuition', 'sch_apex', 'First Term Tuition Fee', 250000, '2026-12-30'),
       ('fc_ict', 'sch_apex', 'Digital Classroom & Lab Levy', 35000, '2026-12-30')
   `).run();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO student_fees (id, school_id, student_id, category_id, invoice_number, amount_due, amount_paid, due_date, status)
     VALUES
       ('sf_1', 'sch_apex', 'usr_student1', 'fc_tuition', 'INV-APX-2026-042', 250000, 200000, '2026-12-30', 'partial'),
@@ -1339,7 +1387,7 @@ export function seedIfEmpty(): void {
       ('sf_3', 'sch_apex', 'usr_student2', 'fc_tuition', 'INV-APX-2026-044', 250000, 250000, '2026-12-30', 'paid')
   `).run();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO payments (id, school_id, subscription_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status, verified_at, created_at)
     VALUES
       ('pay_1', 'sch_apex', 'sub_apex', NULL, 'ENX-SUB-20260115-01', 1800000, 'NGN', 'bank_transfer', 'subscription', 'successful', '2026-01-15T10:20:00Z', '2026-01-15T10:15:00Z'),
@@ -1350,7 +1398,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Promotions
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO promotions (id, name, code, discount_type, discount_value, applicable_plan_id, start_date, expiry_date, usage_limit, usage_count, status)
     VALUES
       ('prm_1', 'New School Launch Offer', 'WELCOME20', 'percentage', 20, 'plan_standard', '2026-01-01', '2027-06-30', 200, 14, 'active'),
@@ -1369,11 +1417,11 @@ export function seedIfEmpty(): void {
   ];
   const insertFlag = db.prepare(`INSERT INTO feature_flags (id, feature_name, label, description, enabled, scope, plan_ids) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   for (const f of flags) {
-    insertFlag.run(f[0], f[1], f[2], f[3], f[4], f[5], f[5] === 'selected_plans' ? JSON.stringify(['plan_standard', 'plan_premium', 'plan_enterprise']) : '[]');
+    await insertFlag.run(f[0], f[1], f[2], f[3], f[4], f[5], f[5] === 'selected_plans' ? JSON.stringify(['plan_standard', 'plan_premium', 'plan_enterprise']) : '[]');
   }
 
   // Notifications
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO notifications (id, school_id, user_id, category, title, message, link_section, is_read)
     VALUES
       ('ntf_1', 'sch_apex', 'usr_student1', 'live_class', 'Live Class In Progress', 'Mrs. Chidinma Eze started Trial Balance & Suspense Accounts.', 'live_classes', 0),
@@ -1385,14 +1433,14 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Support Tickets
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO support_tickets (id, ticket_ref, school_id, user_id, subject, description, category, priority, status, assigned_to)
     VALUES
       ('tkt_1', 'ENX-TKT-1042', 'sch_apex', 'usr_sadmin', 'Custom Report Card Crest Placement', 'Requesting confirmation on PNG dimensions for uploading our school crest onto printed report cards.', 'Academic Setup', 'medium', 'in_progress', 'usr_global'),
       ('tkt_2', 'ENX-TKT-1043', 'sch_meridian', 'usr_m_admin', 'Upgrade Quote for Standard Plan', 'We expect 180 JAMB candidates next quarter and want to review annual pricing with WELCOME20.', 'Billing', 'high', 'open', NULL)
   `).run();
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO ticket_messages (id, ticket_id, sender_id, message)
     VALUES
       ('tm_1', 'tkt_1', 'usr_sadmin', 'Hello team, please advise on optimal logo aspect ratio for A4 report cards.'),
@@ -1400,7 +1448,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // Audit Logs
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO audit_logs (id, school_id, administrator_id, administrator_name, action, resource_type, resource_id, previous_value, new_value, reason)
     VALUES
       ('aud_1', 'sch_apex', 'usr_sadmin', 'Dr. Babatunde Adeyemi', 'result.published', 'student_result', 'res_1', 'approved', 'published', 'End of First Term release'),
@@ -1409,7 +1457,7 @@ export function seedIfEmpty(): void {
   `).run();
 
   // AI Requests seed
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO ai_requests (id, school_id, user_id, module, request_type, provider, model, usage_amount, estimated_cost, latency_ms, status)
     VALUES
       ('air_1', 'sch_apex', 'usr_teacher1', 'examinations', 'generate_questions', 'gemini', 'gemini-helium', 3, 0.008, 1240, 'success'),
@@ -1428,8 +1476,19 @@ export function seedIfEmpty(): void {
     ['maintenance_mode', 'false'],
   ];
   const insertSet = db.prepare('INSERT INTO platform_settings (key, value) VALUES (?, ?)');
-  for (const [k, v] of settings) insertSet.run(k, v);
+  for (const [k, v] of settings) await insertSet.run(k, v);
 }
 
-initSchema();
-seedIfEmpty();
+let initPromise: Promise<void> | null = null;
+export function ensureDbReady(): Promise<void> {
+  if (!initPromise) {
+    initPromise = (async () => {
+      await initSchema();
+      await seedIfEmpty();
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}

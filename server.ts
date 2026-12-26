@@ -4,45 +4,37 @@ import path from 'node:path';
 import fs from 'node:fs';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { publicAndAuthRouter } from './server/routes/publicAndAuth.ts';
-import { academicsRouter } from './server/routes/academics.ts';
-import { assessmentsRouter } from './server/routes/assessments.ts';
-import { adminAndAiRouter } from './server/routes/adminAndAi.ts';
-import { attachWebSocketServer } from './server/ws.ts';
-import './server/db.ts';
+import { createApp } from './server/app.ts';
+import { ensureDbReady } from './server/db.ts';
 
 async function startServer() {
-  const app = express();
+  await ensureDbReady();
+  const app = createApp();
   const port = Number(process.env.PORT || 3000);
 
-  app.set('trust proxy', true);
-  app.use(express.json({ limit: '5mb' }));
-
-  // Basic security headers (no X-Frame-Options to preserve iframe preview)
-  app.use((_req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    next();
-  });
-
-  // Mount API routes
-  app.use('/api', publicAndAuthRouter);
-  app.use('/api', academicsRouter);
-  app.use('/api', assessmentsRouter);
-  app.use('/api', adminAndAiRouter);
-
-  app.use('/api/*', (_req, res) => {
-    res.status(404).json({ error: 'API endpoint not found.' });
-  });
-
   const server = http.createServer(app);
-  attachWebSocketServer(server);
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: process.env.DISABLE_HMR !== 'true' },
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
       appType: 'spa',
+    });
+    // Vite 8 still injects transport.connect() in /@vite/client even with hmr:false & ws:false,
+    // which attempts wss://<host>:24678 and fails behind HTTPS proxies. Strip only that call
+    // while preserving updateStyle, removeStyle, createHotContext, injectQuery, and ErrorOverlay.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) return next();
+        const patched = result.code.replace(
+          /transport\.connect\(createHMRHandler\(handleMessage\)\);/g,
+          '/* HMR WebSocket disabled */',
+        );
+        res.status(200).type('application/javascript').send(patched);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {

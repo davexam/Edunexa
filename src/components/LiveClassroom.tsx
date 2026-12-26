@@ -25,7 +25,7 @@ import {
   Check,
   X,
 } from 'lucide-react';
-import { api, createWsUrl, formatDuration, getAuthToken } from '../lib/api';
+import { api, formatDuration } from '../lib/api';
 import type { LiveClassItem, UserProfile } from '../types';
 import { StatusText } from './ui';
 
@@ -52,6 +52,13 @@ interface ChatMessage {
   created_at: string;
   updated_at?: string | null;
   deleted_at?: string | null;
+}
+
+interface LiveStateResponse {
+  ok: boolean;
+  liveClass: LiveClassItem;
+  participants: Participant[];
+  removed?: boolean;
 }
 
 export function LiveClassroom({
@@ -86,15 +93,21 @@ export function LiveClassroom({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [wsConnected, setWsConnected] = useState(false);
+  const [synced, setSynced] = useState(true);
+  const [sendingChat, setSendingChat] = useState(false);
   const [roomId, setRoomId] = useState<string | null>(liveClass.chat_room_id || null);
 
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const prevMsgCountRef = useRef<number>(0);
+  const joinedRef = useRef<boolean>(false);
+  const exitedRef = useRef<boolean>(false);
+  const prevMutedRef = useRef<boolean>(false);
+  const prevRecordingRef = useRef<boolean>(Boolean(liveClass.is_recording));
+  const prevAllowMicRef = useRef<boolean>(true);
 
   // Countdown before scheduled start
   const [countdownText, setCountdownText] = useState('');
@@ -159,10 +172,118 @@ export function LiveClassroom({
   }, [phase]);
 
   useEffect(() => {
-    if (chatScrollRef.current) {
-      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    if (messages.length !== prevMsgCountRef.current) {
+      prevMsgCountRef.current = messages.length;
+      if (chatScrollRef.current) {
+        chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+      }
     }
   }, [messages]);
+
+  function applyServerState(data: LiveStateResponse) {
+    const lc = data.liveClass;
+    setParticipants(data.participants || []);
+    setIsLocked(Boolean(lc.is_locked));
+    setChatEnabled(lc.chat_enabled !== 0);
+
+    const recNow = Boolean(lc.is_recording);
+    if (recNow !== prevRecordingRef.current) {
+      prevRecordingRef.current = recNow;
+      setIsRecording(recNow);
+      onToast('info', recNow ? 'Class recording is now active.' : 'Class recording stopped.');
+    }
+
+    if (lc.status === 'ended' && !exitedRef.current) {
+      onToast('info', 'This live class has ended.');
+      cleanupAndExit();
+      return;
+    }
+
+    if (data.removed && !isModerator && !exitedRef.current) {
+      onToast('error', 'You have been removed from this classroom by the moderator.');
+      cleanupAndExit();
+      return;
+    }
+
+    if (!isModerator) {
+      const allowMic = lc.allow_student_mic !== 0;
+      const mine = (data.participants || []).find((p) => p.user_id === user.id);
+      const isServerMuted = Boolean(mine?.is_muted);
+
+      if (!allowMic && prevAllowMicRef.current) {
+        setMicOn(false);
+        streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = false));
+        onToast('info', 'The teacher muted all participants.');
+      }
+      prevAllowMicRef.current = allowMic;
+
+      if (isServerMuted !== prevMutedRef.current) {
+        prevMutedRef.current = isServerMuted;
+        if (isServerMuted) {
+          setMicOn(false);
+          streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = false));
+          onToast('info', 'Your microphone was muted by the teacher.');
+        } else {
+          onToast('info', 'You may unmute your microphone now.');
+        }
+      }
+    }
+  }
+
+  // Polling loop for live classroom state, chat messages, and attendance heartbeat
+  useEffect(() => {
+    if (phase !== 'active') return;
+    let cancelled = false;
+
+    async function syncState() {
+      if (document.hidden || exitedRef.current) return;
+      try {
+        const res = await api<LiveStateResponse>(`/live-classes/${liveClass.id}/state`);
+        if (!cancelled) {
+          setSynced(true);
+          applyServerState(res);
+        }
+      } catch {
+        if (!cancelled) setSynced(false);
+      }
+    }
+
+    async function syncMessages() {
+      if (document.hidden || !roomId || exitedRef.current) return;
+      try {
+        const hist = await api<{ messages: ChatMessage[] }>(`/chat/rooms/${roomId}/messages`);
+        if (!cancelled) setMessages(hist.messages || []);
+      } catch {
+        // Ignore transient poll error
+      }
+    }
+
+    async function sendHeartbeat() {
+      if (exitedRef.current) return;
+      try {
+        const res = await api<LiveStateResponse>(`/live-classes/${liveClass.id}/heartbeat`, { method: 'POST' });
+        if (!cancelled) {
+          setSynced(true);
+          applyServerState(res);
+        }
+      } catch {
+        if (!cancelled) setSynced(false);
+      }
+    }
+
+    const stateTimer = window.setInterval(() => {
+      syncState();
+      syncMessages();
+    }, 3000);
+    const heartbeatTimer = window.setInterval(sendHeartbeat, 10000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(stateTimer);
+      window.clearInterval(heartbeatTimer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, liveClass.id, roomId]);
 
   async function enterClassroom() {
     try {
@@ -171,7 +292,6 @@ export function LiveClassroom({
         liveClass: LiveClassItem;
       }>(`/live-classes/${liveClass.id}/join-token`, { method: 'POST' });
 
-      // Teachers/admins starting a scheduled class mark it live automatically
       if (isModerator && tokenRes.liveClass.status === 'scheduled') {
         await api(`/live-classes/${liveClass.id}/status`, {
           method: 'POST',
@@ -179,7 +299,16 @@ export function LiveClassroom({
         });
       }
 
-      const activeRoomId = tokenRes.liveClass.chat_room_id || liveClass.chat_room_id || null;
+      const joined = await api<LiveStateResponse>(`/live-classes/${liveClass.id}/join`, { method: 'POST' });
+      joinedRef.current = true;
+      setParticipants(joined.participants || []);
+      setIsLocked(Boolean(joined.liveClass.is_locked));
+      setChatEnabled(joined.liveClass.chat_enabled !== 0);
+      setIsRecording(Boolean(joined.liveClass.is_recording));
+      prevRecordingRef.current = Boolean(joined.liveClass.is_recording);
+      prevAllowMicRef.current = joined.liveClass.allow_student_mic !== 0;
+
+      const activeRoomId = joined.liveClass.chat_room_id || tokenRes.liveClass.chat_room_id || liveClass.chat_room_id || null;
       setRoomId(activeRoomId);
 
       if (activeRoomId) {
@@ -187,70 +316,7 @@ export function LiveClassroom({
         setMessages(hist.messages || []);
       }
 
-      // Connect WebSocket
-      const ws = new WebSocket(createWsUrl());
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        ws.send(JSON.stringify({ type: 'auth', token: getAuthToken() }));
-      };
-
-      ws.onmessage = (evt) => {
-        try {
-          const msg = JSON.parse(evt.data);
-          if (msg.type === 'auth:ok') {
-            setWsConnected(true);
-            ws.send(JSON.stringify({ type: 'class:join', liveClassId: liveClass.id }));
-            if (activeRoomId) {
-              ws.send(JSON.stringify({ type: 'chat:join', roomId: activeRoomId }));
-            }
-          } else if (msg.type === 'class:error') {
-            setBlockMessage(String(msg.error || 'Unable to join classroom.'));
-            setPhase('blocked');
-          } else if (msg.type === 'class:roster') {
-            setParticipants(msg.participants || []);
-          } else if (msg.type === 'class:ended') {
-            onToast('info', 'This live class has ended.');
-            cleanupAndExit();
-          } else if (msg.type === 'class:moderation') {
-            if (msg.action === 'mute_all' && !isModerator) {
-              setMicOn(false);
-              streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = false));
-              onToast('info', 'The teacher muted all participants.');
-            } else if (msg.action === 'mute_student' && msg.targetId === user.id) {
-              setMicOn(!msg.muted);
-              streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !msg.muted));
-              onToast('info', msg.muted ? 'Your microphone was muted by the teacher.' : 'You may unmute your microphone now.');
-            } else if (msg.action === 'lock') {
-              setIsLocked(Boolean(msg.locked));
-            } else if (msg.action === 'chat_toggle') {
-              setChatEnabled(Boolean(msg.enabled));
-            } else if (msg.action === 'recording_toggle') {
-              setIsRecording(Boolean(msg.recording));
-              onToast('info', msg.recording ? 'Class recording is now active.' : 'Class recording stopped.');
-            } else if (msg.action === 'removed' && msg.targetId === user.id) {
-              onToast('error', 'You have been removed from this classroom by the moderator.');
-              cleanupAndExit();
-            }
-          } else if (msg.type === 'chat:message') {
-            setMessages((prev) => [...prev, msg.message]);
-          } else if (msg.type === 'chat:edited') {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === msg.messageId ? { ...m, message: msg.message, updated_at: new Date().toISOString() } : m))
-            );
-          } else if (msg.type === 'chat:deleted') {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === msg.messageId ? { ...m, message: '[Message removed]', deleted_at: new Date().toISOString() } : m
-              )
-            );
-          }
-        } catch {
-          // Ignore malformed frame
-        }
-      };
-
-      ws.onclose = () => setWsConnected(false);
+      setSynced(true);
       setPhase('active');
     } catch (err) {
       setBlockMessage(err instanceof Error ? err.message : 'Unable to join this classroom.');
@@ -259,9 +325,10 @@ export function LiveClassroom({
   }
 
   function cleanupAndExit() {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'class:leave' }));
-      wsRef.current.close();
+    if (exitedRef.current) return;
+    exitedRef.current = true;
+    if (joinedRef.current) {
+      api(`/live-classes/${liveClass.id}/leave`, { method: 'POST' }).catch(() => undefined);
     }
     streamRef.current?.getTracks().forEach((t) => t.stop());
     screenStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -312,46 +379,109 @@ export function LiveClassroom({
     }
   }
 
-  function toggleHand() {
+  async function toggleHand() {
     const next = !handRaised;
     setHandRaised(next);
-    wsRef.current?.send(JSON.stringify({ type: 'class:raise_hand', raised: next }));
-  }
-
-  function sendMod(type: string, extra: Record<string, unknown> = {}) {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type, ...extra }));
+    try {
+      const res = await api<{ ok: boolean; participants: Participant[] }>(`/live-classes/${liveClass.id}/hand`, {
+        method: 'POST',
+        body: JSON.stringify({ raised: next }),
+      });
+      setParticipants(res.participants || []);
+    } catch {
+      // Revert quietly if disconnected
     }
   }
 
-  function handleEndClass() {
-    sendMod('class:end');
-    api(`/live-classes/${liveClass.id}/status`, {
-      method: 'POST',
-      body: JSON.stringify({ action: 'end' }),
-    }).catch(() => undefined);
+  async function sendMod(action: string, extra: Record<string, unknown> = {}) {
+    try {
+      const res = await api<LiveStateResponse>(`/live-classes/${liveClass.id}/moderate`, {
+        method: 'POST',
+        body: JSON.stringify({ action, ...extra }),
+      });
+      applyServerState(res);
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to apply moderation action.');
+    }
+  }
+
+  async function handleEndClass() {
+    try {
+      await api(`/live-classes/${liveClass.id}/moderate`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'end' }),
+      });
+    } catch {
+      await api(`/live-classes/${liveClass.id}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ action: 'end' }),
+      }).catch(() => undefined);
+    }
     cleanupAndExit();
   }
 
-  function sendChat(e: React.FormEvent) {
+  async function sendChat(e: React.FormEvent) {
     e.preventDefault();
-    if (!chatInput.trim() || !roomId || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    if (!chatInput.trim() || !roomId || sendingChat) return;
     if (!chatEnabled && !isModerator) {
       onToast('error', 'Chat is currently disabled by the teacher.');
       return;
     }
-    wsRef.current.send(
-      JSON.stringify({
-        type: 'chat:send',
-        roomId,
-        message: chatInput.trim(),
-        replyToId: replyTo?.id || null,
-        isAnnouncement: isModerator && asAnnouncement,
-      })
-    );
-    setChatInput('');
-    setReplyTo(null);
-    setAsAnnouncement(false);
+    setSendingChat(true);
+    try {
+      const res = await api<{ ok: boolean; message: ChatMessage }>(`/chat/rooms/${roomId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({
+          message: chatInput.trim(),
+          replyToId: replyTo?.id || null,
+          isAnnouncement: isModerator && asAnnouncement,
+        }),
+      });
+      if (res.message) {
+        setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+      }
+      setChatInput('');
+      setReplyTo(null);
+      setAsAnnouncement(false);
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to send message.');
+    } finally {
+      setSendingChat(false);
+    }
+  }
+
+  async function saveEdit(messageId: string) {
+    const next = editingText.trim();
+    if (!next) {
+      setEditingId(null);
+      return;
+    }
+    try {
+      await api(`/chat/messages/${messageId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ message: next }),
+      });
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, message: next, updated_at: new Date().toISOString() } : m))
+      );
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to edit message.');
+    } finally {
+      setEditingId(null);
+    }
+  }
+
+  async function deleteMsg(messageId: string) {
+    try {
+      await api(`/chat/messages/${messageId}`, { method: 'DELETE' });
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId ? { ...m, message: '[Message removed]', deleted_at: new Date().toISOString() } : m
+        )
+      );
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to delete message.');
+    }
   }
 
   async function reportMsg(id: string) {
@@ -458,7 +588,7 @@ export function LiveClassroom({
                 <p className="text-blue-300 font-medium tabular-nums">{countdownText}</p>
               </div>
               <p className="mt-4 text-[11px] text-slate-400">
-                Attendance duration is automatically recorded from your real-time connection while inside the classroom.
+                Attendance duration is automatically recorded from your active session heartbeat while inside the classroom.
               </p>
             </div>
             <div className="mt-6 flex flex-col gap-2">
@@ -508,7 +638,7 @@ export function LiveClassroom({
             )}
           </div>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            {wsConnected ? 'Live connection active' : 'Reconnecting to classroom...'} · {participants.length || 1} participant(s)
+            {synced ? 'Live sync active' : 'Reconnecting to classroom...'} · {participants.length || 1} participant(s)
           </p>
         </div>
         <button
@@ -648,7 +778,7 @@ export function LiveClassroom({
                           {(m.sender_id === user.id || isModerator) && !m.deleted_at && (
                             <button
                               type="button"
-                              onClick={() => sendMod('chat:delete', { messageId: m.id })}
+                              onClick={() => deleteMsg(m.id)}
                               className="p-0.5 hover:text-rose-400"
                               title="Delete"
                             >
@@ -676,12 +806,7 @@ export function LiveClassroom({
                           />
                           <button
                             type="button"
-                            onClick={() => {
-                              if (wsRef.current?.readyState === WebSocket.OPEN && editingText.trim()) {
-                                wsRef.current.send(JSON.stringify({ type: 'chat:edit', messageId: m.id, message: editingText.trim() }));
-                              }
-                              setEditingId(null);
-                            }}
+                            onClick={() => saveEdit(m.id)}
                             className="p-1 rounded bg-blue-600 text-white"
                           >
                             <Check className="h-3 w-3" />
@@ -730,7 +855,7 @@ export function LiveClassroom({
                   />
                   <button
                     type="submit"
-                    disabled={(!chatEnabled && !isModerator) || !chatInput.trim()}
+                    disabled={(!chatEnabled && !isModerator) || !chatInput.trim() || sendingChat}
                     className="rounded-lg bg-blue-600 px-3 text-white hover:bg-blue-700 disabled:opacity-50"
                     aria-label="Send chat message"
                   >
@@ -745,14 +870,14 @@ export function LiveClassroom({
                 <div className="grid grid-cols-2 gap-2 pb-2 border-b border-slate-800">
                   <button
                     type="button"
-                    onClick={() => sendMod('class:mute_all')}
+                    onClick={() => sendMod('mute_all')}
                     className="rounded-lg bg-slate-800 px-2.5 py-2 text-[11px] font-semibold hover:bg-slate-700 flex items-center justify-center gap-1"
                   >
                     <VolumeX className="h-3.5 w-3.5" /> Mute All
                   </button>
                   <button
                     type="button"
-                    onClick={() => sendMod('class:chat_toggle', { enabled: !chatEnabled })}
+                    onClick={() => sendMod('chat_toggle', { enabled: !chatEnabled })}
                     className="rounded-lg bg-slate-800 px-2.5 py-2 text-[11px] font-semibold hover:bg-slate-700"
                   >
                     {chatEnabled ? 'Disable Chat' : 'Enable Chat'}
@@ -772,7 +897,7 @@ export function LiveClassroom({
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => sendMod('class:mute_student', { userId: p.user_id, muted: !p.is_muted })}
+                        onClick={() => sendMod('mute_student', { userId: p.user_id, muted: !p.is_muted })}
                         className="rounded p-1.5 bg-slate-700 hover:bg-slate-600 text-slate-200"
                         title={p.is_muted ? 'Allow speak' : 'Mute participant'}
                       >
@@ -780,7 +905,7 @@ export function LiveClassroom({
                       </button>
                       <button
                         type="button"
-                        onClick={() => sendMod('class:remove_participant', { userId: p.user_id })}
+                        onClick={() => sendMod('remove_participant', { userId: p.user_id })}
                         className="rounded p-1.5 bg-rose-900/60 hover:bg-rose-700 text-rose-200"
                         title="Remove participant"
                       >
@@ -842,7 +967,7 @@ export function LiveClassroom({
           <>
             <button
               type="button"
-              onClick={() => sendMod('class:lock', { locked: !isLocked })}
+              onClick={() => sendMod('lock', { locked: !isLocked })}
               className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold ${
                 isLocked ? 'bg-amber-600 text-white' : 'bg-slate-800 text-white hover:bg-slate-700'
               }`}
@@ -853,7 +978,7 @@ export function LiveClassroom({
             {liveClass.recording_enabled ? (
               <button
                 type="button"
-                onClick={() => sendMod('class:recording_toggle', { recording: !isRecording })}
+                onClick={() => sendMod('recording_toggle', { recording: !isRecording })}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold ${
                   isRecording ? 'bg-rose-600 text-white' : 'bg-slate-800 text-white hover:bg-slate-700'
                 }`}

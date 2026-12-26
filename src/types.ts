@@ -72,6 +72,7 @@ export interface LiveClassItem {
   is_recording: number;
   is_locked: number;
   chat_enabled: number;
+  allow_student_mic?: number;
   timezone: string;
   chat_room_id?: string | null;
   participant_count?: number;

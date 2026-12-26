@@ -1,14 +1,14 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { db, newId } from '../db.ts';
-import { recordAudit, requireAuth, requireRole } from '../auth.ts';
+import { asyncHandler, recordAudit, requireAuth, requireRole } from '../auth.ts';
 import { pushUserNotification } from '../ws.ts';
 
 export const assessmentsRouter = Router();
 
 // Helper: compute grade from school's active grading policy
-function computeGrade(schoolId: string, totalScore: number): { grade: string; remark: string } {
-  const policy = db.prepare('SELECT grading_scale FROM grading_policies WHERE school_id = ? AND is_active = 1 ORDER BY created_at DESC LIMIT 1').get(schoolId) as { grading_scale: string } | undefined;
+async function computeGrade(schoolId: string, totalScore: number): Promise<{ grade: string; remark: string }> {
+  const policy = (await db.prepare('SELECT grading_scale FROM grading_policies WHERE school_id = ? AND is_active = 1 ORDER BY created_at DESC LIMIT 1').get(schoolId)) as { grading_scale: string } | undefined;
   const scale = policy
     ? (JSON.parse(policy.grading_scale) as Array<{ grade: string; min: number; max: number; remark: string }>)
     : [
@@ -48,7 +48,6 @@ function autoGradeAnswer(question: Record<string, unknown>, rawAnswer: string): 
       const matches = gotArr.filter((g) => expectedArr.includes(g)).length;
       const wrong = gotArr.filter((g) => !expectedArr.includes(g)).length;
       if (wrong === 0 && matches === expectedArr.length) return maxMarks;
-      // Partial marks
       return Math.max(0, Math.round(((matches - wrong * 0.5) / expectedArr.length) * maxMarks * 10) / 10);
     } catch {
       return 0;
@@ -70,13 +69,13 @@ function autoGradeAnswer(question: Record<string, unknown>, rawAnswer: string): 
       return 0;
     }
   }
-  return null; // Manual grading required for short_answer/essay/file_upload
+  return null;
 }
 
-function finalizeAttempt(attemptId: string, status: 'submitted' | 'auto_submitted'): number {
-  const attempt = db.prepare('SELECT * FROM assessment_attempts WHERE id = ?').get(attemptId) as Record<string, unknown>;
-  const questions = db.prepare('SELECT * FROM questions WHERE assessment_id = ?').all(String(attempt.assessment_id)) as Array<Record<string, unknown>>;
-  const answers = db.prepare('SELECT * FROM student_answers WHERE attempt_id = ?').all(attemptId) as Array<Record<string, unknown>>;
+async function finalizeAttempt(attemptId: string, status: 'submitted' | 'auto_submitted'): Promise<number> {
+  const attempt = (await db.prepare('SELECT * FROM assessment_attempts WHERE id = ?').get(attemptId)) as Record<string, unknown>;
+  const questions = (await db.prepare('SELECT * FROM questions WHERE assessment_id = ?').all(String(attempt.assessment_id))) as Array<Record<string, unknown>>;
+  const answers = (await db.prepare('SELECT * FROM student_answers WHERE attempt_id = ?').all(attemptId)) as Array<Record<string, unknown>>;
   const ansMap = new Map(answers.map((a) => [String(a.question_id), a]));
 
   let totalScore = 0;
@@ -88,9 +87,9 @@ function finalizeAttempt(attemptId: string, status: 'submitted' | 'auto_submitte
     if (auto !== null) {
       totalScore += auto;
       if (a) {
-        db.prepare(`UPDATE student_answers SET awarded_marks = ?, graded_at = datetime('now') WHERE id = ?`).run(auto, String(a.id));
+        await db.prepare(`UPDATE student_answers SET awarded_marks = ?, graded_at = datetime('now') WHERE id = ?`).run(auto, String(a.id));
       } else {
-        db.prepare(`INSERT INTO student_answers (id, attempt_id, question_id, answer, awarded_marks, graded_at) VALUES (?, ?, ?, '', ?, datetime('now'))`).run(newId('sa'), attemptId, String(q.id), auto);
+        await db.prepare(`INSERT INTO student_answers (id, attempt_id, question_id, answer, awarded_marks, graded_at) VALUES (?, ?, ?, '', ?, datetime('now'))`).run(newId('sa'), attemptId, String(q.id), auto);
       }
     } else {
       allAuto = false;
@@ -99,15 +98,15 @@ function finalizeAttempt(attemptId: string, status: 'submitted' | 'auto_submitte
   }
 
   const finalStatus = allAuto ? 'graded' : status;
-  db.prepare(`UPDATE assessment_attempts SET status = ?, submitted_at = datetime('now'), score = ? WHERE id = ?`).run(finalStatus, totalScore, attemptId);
+  await db.prepare(`UPDATE assessment_attempts SET status = ?, submitted_at = datetime('now'), score = ? WHERE id = ?`).run(finalStatus, totalScore, attemptId);
   return totalScore;
 }
 
 // ===== ASSESSMENTS LIST & CRUD =====
-assessmentsRouter.get('/assessments', requireAuth, (req, res) => {
+assessmentsRouter.get('/assessments', requireAuth, asyncHandler(async (req, res) => {
   const u = req.user!;
   if (u.role === 'global_admin') {
-    const rows = db.prepare(`
+    const rows = await db.prepare(`
       SELECT a.*, s.school_name, c.title as course_title, u.full_name as teacher_name,
              (SELECT COUNT(*) FROM questions q WHERE q.assessment_id = a.id) as question_count,
              (SELECT COUNT(*) FROM assessment_attempts att WHERE att.assessment_id = a.id) as attempt_count
@@ -120,7 +119,7 @@ assessmentsRouter.get('/assessments', requireAuth, (req, res) => {
     res.json({ assessments: rows });
     return;
   }
-  const rows = db.prepare(`
+  const rows = await db.prepare(`
     SELECT a.*, c.title as course_title, c.code as course_code, u.full_name as teacher_name,
            (SELECT COUNT(*) FROM questions q WHERE q.assessment_id = a.id) as question_count,
            (SELECT COUNT(*) FROM assessment_attempts att WHERE att.assessment_id = a.id) as attempt_count,
@@ -134,9 +133,9 @@ assessmentsRouter.get('/assessments', requireAuth, (req, res) => {
     ORDER BY a.start_time DESC
   `).all(u.id, u.id, u.id, u.school_id);
   res.json({ assessments: rows });
-});
+}));
 
-assessmentsRouter.post('/assessments', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
+assessmentsRouter.post('/assessments', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
   const schema = z.object({
     courseId: z.string().min(1),
     title: z.string().trim().min(3).max(160),
@@ -161,36 +160,36 @@ assessmentsRouter.post('/assessments', requireAuth, requireRole('teacher', 'scho
   }
   const d = parsed.data;
   const id = newId('asm');
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO assessments (id, school_id, course_id, teacher_id, title, assessment_type, description, instructions, total_marks, pass_mark, start_time, end_time, duration_minutes, randomize_questions, allow_multiple_attempts, show_results_immediately, allow_review_after_submit, status)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(id, req.user!.school_id, d.courseId, req.user!.id, d.title, d.assessmentType, d.description, d.instructions, d.totalMarks, d.passMark, d.startTime, d.endTime, d.durationMinutes, d.randomizeQuestions ? 1 : 0, d.allowMultipleAttempts ? 1 : 0, d.showResultsImmediately ? 1 : 0, d.allowReviewAfterSubmit ? 1 : 0, d.status);
-  recordAudit(req.user!, 'assessment.created', 'assessment', id, '', d.title, 'Assessment created');
+  await recordAudit(req.user!, 'assessment.created', 'assessment', id, '', d.title, 'Assessment created');
   res.status(201).json({ ok: true, id });
-});
+}));
 
-assessmentsRouter.patch('/assessments/:id/status', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
+assessmentsRouter.patch('/assessments/:id/status', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
   const status = String(req.body?.status || '');
   if (!['draft', 'scheduled', 'published', 'active', 'closed', 'archived'].includes(status)) {
     res.status(400).json({ error: 'Invalid status.' });
     return;
   }
-  db.prepare('UPDATE assessments SET status = ? WHERE id = ? AND school_id = ?').run(status, req.params.id, req.user!.school_id);
+  await db.prepare('UPDATE assessments SET status = ? WHERE id = ? AND school_id = ?').run(status, req.params.id, req.user!.school_id);
   res.json({ ok: true });
-});
+}));
 
 // ===== QUESTION BANK & BULK IMPORT =====
-assessmentsRouter.get('/questions/bank', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
-  const questions = db.prepare(`SELECT * FROM questions WHERE school_id = ? ORDER BY created_at DESC`).all(req.user!.school_id) as Array<Record<string, unknown>>;
+assessmentsRouter.get('/questions/bank', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
+  const questions = (await db.prepare(`SELECT * FROM questions WHERE school_id = ? ORDER BY created_at DESC`).all(req.user!.school_id)) as Array<Record<string, unknown>>;
   res.json({
     questions: questions.map((q) => ({
       ...q,
       options: q.options ? JSON.parse(String(q.options)) : [],
     })),
   });
-});
+}));
 
-assessmentsRouter.post('/questions', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
+assessmentsRouter.post('/questions', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
   const schema = z.object({
     assessmentId: z.string().optional().nullable(),
     subject: z.string().trim().max(100).optional().default('General'),
@@ -213,14 +212,14 @@ assessmentsRouter.post('/questions', requireAuth, requireRole('teacher', 'school
   const d = parsed.data;
   const id = newId('q');
   const correctStr = typeof d.correctAnswer === 'string' ? d.correctAnswer : JSON.stringify(d.correctAnswer);
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO questions (id, school_id, assessment_id, subject, topic, class_level, question_text, question_type, marks, options, correct_answer, explanation, difficulty, is_bank_item)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(id, req.user!.school_id, d.assessmentId || null, d.subject, d.topic, d.classLevel, d.questionText, d.questionType, d.marks, JSON.stringify(d.options), correctStr, d.explanation, d.difficulty, d.isBankItem ? 1 : 0);
   res.status(201).json({ ok: true, id });
-});
+}));
 
-assessmentsRouter.post('/questions/bulk-import', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
+assessmentsRouter.post('/questions/bulk-import', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
   const schema = z.object({
     assessmentId: z.string().optional().nullable(),
     rows: z.array(z.object({
@@ -244,19 +243,19 @@ assessmentsRouter.post('/questions/bulk-import', requireAuth, requireRole('teach
     VALUES (?, ?, ?, ?, ?, 'All', ?, ?, ?, ?, ?, ?, 1)
   `);
   for (const r of parsed.data.rows) {
-    insert.run(newId('q'), req.user!.school_id, parsed.data.assessmentId || null, r.subject, r.topic, r.question_text, r.question_type, r.marks, JSON.stringify(r.options), r.correct_answer, r.difficulty);
+    await insert.run(newId('q'), req.user!.school_id, parsed.data.assessmentId || null, r.subject, r.topic, r.question_text, r.question_type, r.marks, JSON.stringify(r.options), r.correct_answer, r.difficulty);
   }
   res.status(201).json({ ok: true, imported: parsed.data.rows.length });
-});
+}));
 
-assessmentsRouter.delete('/questions/:id', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
-  db.prepare('DELETE FROM questions WHERE id = ? AND school_id = ?').run(req.params.id, req.user!.school_id);
+assessmentsRouter.delete('/questions/:id', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
+  await db.prepare('DELETE FROM questions WHERE id = ? AND school_id = ?').run(req.params.id, req.user!.school_id);
   res.json({ ok: true });
-});
+}));
 
 // ===== SERVER-ENFORCED EXAM ATTEMPT RUNNER =====
-assessmentsRouter.post('/assessments/:id/start', requireAuth, requireRole('student'), (req, res) => {
-  const assessment = db.prepare('SELECT * FROM assessments WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id) as Record<string, unknown> | undefined;
+assessmentsRouter.post('/assessments/:id/start', requireAuth, requireRole('student'), asyncHandler(async (req, res) => {
+  const assessment = (await db.prepare('SELECT * FROM assessments WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id)) as Record<string, unknown> | undefined;
   if (!assessment) {
     res.status(404).json({ error: 'Assessment not found.' });
     return;
@@ -275,16 +274,16 @@ assessmentsRouter.post('/assessments/:id/start', requireAuth, requireRole('stude
     return;
   }
 
-  // Resume active in-progress attempt if exists
-  let attempt = db.prepare(`SELECT * FROM assessment_attempts WHERE assessment_id = ? AND student_id = ? AND status = 'in_progress' ORDER BY attempt_number DESC LIMIT 1`).get(req.params.id, req.user!.id) as Record<string, unknown> | undefined;
+  let attempt = (await db.prepare(`SELECT * FROM assessment_attempts WHERE assessment_id = ? AND student_id = ? AND status = 'in_progress' ORDER BY attempt_number DESC LIMIT 1`).get(req.params.id, req.user!.id)) as Record<string, unknown> | undefined;
 
   if (attempt && new Date(String(attempt.expires_at)).getTime() <= nowMs) {
-    finalizeAttempt(String(attempt.id), 'auto_submitted');
+    await finalizeAttempt(String(attempt.id), 'auto_submitted');
     attempt = undefined;
   }
 
   if (!attempt) {
-    const prevCount = (db.prepare('SELECT COUNT(*) as c FROM assessment_attempts WHERE assessment_id = ? AND student_id = ?').get(req.params.id, req.user!.id) as { c: number }).c;
+    const prevRow = (await db.prepare('SELECT COUNT(*) as c FROM assessment_attempts WHERE assessment_id = ? AND student_id = ?').get(req.params.id, req.user!.id)) as { c: number } | undefined;
+    const prevCount = Number(prevRow?.c || 0);
     if (prevCount > 0 && Number(assessment.allow_multiple_attempts) !== 1) {
       res.status(409).json({ error: 'You have already submitted this examination. Multiple attempts are not permitted.' });
       return;
@@ -295,21 +294,20 @@ assessmentsRouter.post('/assessments/:id/start', requireAuth, requireRole('stude
     const windowEnd = new Date(String(assessment.end_time)).getTime();
     const expiresIso = new Date(Math.min(durationEnd, windowEnd)).toISOString();
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO assessment_attempts (id, assessment_id, student_id, started_at, expires_at, attempt_number, status)
       VALUES (?, ?, ?, ?, ?, ?, 'in_progress')
     `).run(id, req.params.id, req.user!.id, startedIso, expiresIso, prevCount + 1);
-    attempt = db.prepare('SELECT * FROM assessment_attempts WHERE id = ?').get(id) as Record<string, unknown>;
+    attempt = (await db.prepare('SELECT * FROM assessment_attempts WHERE id = ?').get(id)) as Record<string, unknown>;
   }
 
-  // NEVER expose correct_answer or explanation to students during an attempt!
-  const questions = db.prepare(`
+  const questions = (await db.prepare(`
     SELECT id, question_text, question_type, marks, options, difficulty
     FROM questions WHERE assessment_id = ?
     ORDER BY created_at ASC
-  `).all(req.params.id) as Array<Record<string, unknown>>;
+  `).all(req.params.id)) as Array<Record<string, unknown>>;
 
-  const savedAnswers = db.prepare('SELECT question_id, answer FROM student_answers WHERE attempt_id = ?').all(String(attempt.id)) as Array<{ question_id: string; answer: string }>;
+  const savedAnswers = (await db.prepare('SELECT question_id, answer FROM student_answers WHERE attempt_id = ?').all(String(attempt.id))) as Array<{ question_id: string; answer: string }>;
 
   res.json({
     attempt,
@@ -327,33 +325,33 @@ assessmentsRouter.post('/assessments/:id/start', requireAuth, requireRole('stude
     questions: questions.map((q) => ({ ...q, options: q.options ? JSON.parse(String(q.options)) : [] })),
     savedAnswers: Object.fromEntries(savedAnswers.map((a) => [a.question_id, a.answer])),
   });
-});
+}));
 
-assessmentsRouter.post('/attempts/:attemptId/save', requireAuth, requireRole('student'), (req, res) => {
-  const attempt = db.prepare('SELECT * FROM assessment_attempts WHERE id = ? AND student_id = ?').get(req.params.attemptId, req.user!.id) as Record<string, unknown> | undefined;
+assessmentsRouter.post('/attempts/:attemptId/save', requireAuth, requireRole('student'), asyncHandler(async (req, res) => {
+  const attempt = (await db.prepare('SELECT * FROM assessment_attempts WHERE id = ? AND student_id = ?').get(req.params.attemptId, req.user!.id)) as Record<string, unknown> | undefined;
   if (!attempt || attempt.status !== 'in_progress') {
     res.status(409).json({ error: 'This attempt is no longer active.' });
     return;
   }
   if (Date.now() > new Date(String(attempt.expires_at)).getTime()) {
-    const score = finalizeAttempt(req.params.attemptId, 'auto_submitted');
+    const score = await finalizeAttempt(req.params.attemptId, 'auto_submitted');
     res.status(409).json({ error: 'Time expired. Your saved answers were automatically submitted.', autoSubmitted: true, score });
     return;
   }
   const questionId = String(req.body?.questionId || '');
   const answer = typeof req.body?.answer === 'string' ? req.body.answer : JSON.stringify(req.body?.answer ?? '');
 
-  const existing = db.prepare('SELECT id FROM student_answers WHERE attempt_id = ? AND question_id = ?').get(req.params.attemptId, questionId) as { id: string } | undefined;
+  const existing = (await db.prepare('SELECT id FROM student_answers WHERE attempt_id = ? AND question_id = ?').get(req.params.attemptId, questionId)) as { id: string } | undefined;
   if (existing) {
-    db.prepare('UPDATE student_answers SET answer = ? WHERE id = ?').run(answer, existing.id);
+    await db.prepare('UPDATE student_answers SET answer = ? WHERE id = ?').run(answer, existing.id);
   } else {
-    db.prepare('INSERT INTO student_answers (id, attempt_id, question_id, answer) VALUES (?, ?, ?, ?)').run(newId('sa'), req.params.attemptId, questionId, answer);
+    await db.prepare('INSERT INTO student_answers (id, attempt_id, question_id, answer) VALUES (?, ?, ?, ?)').run(newId('sa'), req.params.attemptId, questionId, answer);
   }
   res.json({ ok: true, savedAt: new Date().toISOString() });
-});
+}));
 
-assessmentsRouter.post('/attempts/:attemptId/submit', requireAuth, requireRole('student'), (req, res) => {
-  const attempt = db.prepare('SELECT * FROM assessment_attempts WHERE id = ? AND student_id = ?').get(req.params.attemptId, req.user!.id) as Record<string, unknown> | undefined;
+assessmentsRouter.post('/attempts/:attemptId/submit', requireAuth, requireRole('student'), asyncHandler(async (req, res) => {
+  const attempt = (await db.prepare('SELECT * FROM assessment_attempts WHERE id = ? AND student_id = ?').get(req.params.attemptId, req.user!.id)) as Record<string, unknown> | undefined;
   if (!attempt) {
     res.status(404).json({ error: 'Attempt not found.' });
     return;
@@ -363,8 +361,8 @@ assessmentsRouter.post('/attempts/:attemptId/submit', requireAuth, requireRole('
     return;
   }
   const expired = Date.now() > new Date(String(attempt.expires_at)).getTime();
-  const score = finalizeAttempt(req.params.attemptId, expired ? 'auto_submitted' : 'submitted');
-  const assessment = db.prepare('SELECT show_results_immediately, allow_review_after_submit, total_marks FROM assessments WHERE id = ?').get(String(attempt.assessment_id)) as {
+  const score = await finalizeAttempt(req.params.attemptId, expired ? 'auto_submitted' : 'submitted');
+  const assessment = (await db.prepare('SELECT show_results_immediately, allow_review_after_submit, total_marks FROM assessments WHERE id = ?').get(String(attempt.assessment_id))) as {
     show_results_immediately: number;
     allow_review_after_submit: number;
     total_marks: number;
@@ -376,16 +374,16 @@ assessmentsRouter.post('/attempts/:attemptId/submit', requireAuth, requireRole('
     totalMarks: assessment.total_marks,
     showResultsImmediately: Boolean(assessment.show_results_immediately),
   });
-});
+}));
 
 // Teacher view attempts & manual grade subjective questions
-assessmentsRouter.get('/assessments/:id/attempts', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
-  const assessment = db.prepare('SELECT school_id FROM assessments WHERE id = ?').get(req.params.id) as { school_id: string } | undefined;
+assessmentsRouter.get('/assessments/:id/attempts', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
+  const assessment = (await db.prepare('SELECT school_id FROM assessments WHERE id = ?').get(req.params.id)) as { school_id: string } | undefined;
   if (!assessment || assessment.school_id !== req.user!.school_id) {
     res.status(404).json({ error: 'Assessment not found.' });
     return;
   }
-  const attempts = db.prepare(`
+  const attempts = await db.prepare(`
     SELECT att.*, u.full_name as student_name, u.identifier_code
     FROM assessment_attempts att
     JOIN users u ON u.id = att.student_id
@@ -393,21 +391,21 @@ assessmentsRouter.get('/assessments/:id/attempts', requireAuth, requireRole('tea
     ORDER BY att.started_at DESC
   `).all(req.params.id);
   res.json({ attempts });
-});
+}));
 
-assessmentsRouter.get('/attempts/:attemptId/details', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
-  const attempt = db.prepare(`
+assessmentsRouter.get('/attempts/:attemptId/details', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
+  const attempt = (await db.prepare(`
     SELECT att.*, u.full_name as student_name, u.identifier_code, a.title as assessment_title, a.school_id
     FROM assessment_attempts att
     JOIN users u ON u.id = att.student_id
     JOIN assessments a ON a.id = att.assessment_id
     WHERE att.id = ?
-  `).get(req.params.attemptId) as Record<string, unknown> | undefined;
+  `).get(req.params.attemptId)) as Record<string, unknown> | undefined;
   if (!attempt || attempt.school_id !== req.user!.school_id) {
     res.status(404).json({ error: 'Attempt not found.' });
     return;
   }
-  const items = db.prepare(`
+  const items = await db.prepare(`
     SELECT q.id as question_id, q.question_text, q.question_type, q.marks as max_marks, q.correct_answer, q.explanation,
            sa.id as answer_id, sa.answer, sa.awarded_marks, sa.feedback, sa.ai_suggested_marks, sa.ai_suggested_feedback
     FROM questions q
@@ -415,9 +413,9 @@ assessmentsRouter.get('/attempts/:attemptId/details', requireAuth, requireRole('
     WHERE q.assessment_id = ?
   `).all(req.params.attemptId, String(attempt.assessment_id));
   res.json({ attempt, items });
-});
+}));
 
-assessmentsRouter.post('/attempts/:attemptId/grade-item', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
+assessmentsRouter.post('/attempts/:attemptId/grade-item', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
   const schema = z.object({
     questionId: z.string(),
     awardedMarks: z.number().min(0),
@@ -428,27 +426,36 @@ assessmentsRouter.post('/attempts/:attemptId/grade-item', requireAuth, requireRo
     res.status(400).json({ error: 'Invalid mark payload.' });
     return;
   }
-  const q = db.prepare('SELECT marks FROM questions WHERE id = ?').get(parsed.data.questionId) as { marks: number } | undefined;
+  const attempt = (await db.prepare(`
+    SELECT att.id, a.school_id FROM assessment_attempts att
+    JOIN assessments a ON a.id = att.assessment_id
+    WHERE att.id = ?
+  `).get(req.params.attemptId)) as { id: string; school_id: string } | undefined;
+  if (!attempt || attempt.school_id !== req.user!.school_id) {
+    res.status(404).json({ error: 'Attempt not found.' });
+    return;
+  }
+  const q = (await db.prepare('SELECT marks FROM questions WHERE id = ? AND school_id = ?').get(parsed.data.questionId, req.user!.school_id)) as { marks: number } | undefined;
   if (!q || parsed.data.awardedMarks > q.marks) {
     res.status(400).json({ error: `Marks must be between 0 and ${q?.marks ?? 0}.` });
     return;
   }
-  const existing = db.prepare('SELECT id FROM student_answers WHERE attempt_id = ? AND question_id = ?').get(req.params.attemptId, parsed.data.questionId) as { id: string } | undefined;
+  const existing = (await db.prepare('SELECT id FROM student_answers WHERE attempt_id = ? AND question_id = ?').get(req.params.attemptId, parsed.data.questionId)) as { id: string } | undefined;
   if (existing) {
-    db.prepare(`UPDATE student_answers SET awarded_marks = ?, feedback = ?, graded_by = ?, graded_at = datetime('now') WHERE id = ?`).run(parsed.data.awardedMarks, parsed.data.feedback, req.user!.id, existing.id);
+    await db.prepare(`UPDATE student_answers SET awarded_marks = ?, feedback = ?, graded_by = ?, graded_at = datetime('now') WHERE id = ?`).run(parsed.data.awardedMarks, parsed.data.feedback, req.user!.id, existing.id);
   } else {
-    db.prepare(`INSERT INTO student_answers (id, attempt_id, question_id, answer, awarded_marks, feedback, graded_by, graded_at) VALUES (?, ?, ?, '', ?, ?, ?, datetime('now'))`).run(newId('sa'), req.params.attemptId, parsed.data.questionId, parsed.data.awardedMarks, parsed.data.feedback, req.user!.id);
+    await db.prepare(`INSERT INTO student_answers (id, attempt_id, question_id, answer, awarded_marks, feedback, graded_by, graded_at) VALUES (?, ?, ?, '', ?, ?, ?, datetime('now'))`).run(newId('sa'), req.params.attemptId, parsed.data.questionId, parsed.data.awardedMarks, parsed.data.feedback, req.user!.id);
   }
-  const sumRow = db.prepare('SELECT COALESCE(SUM(awarded_marks), 0) as total FROM student_answers WHERE attempt_id = ?').get(req.params.attemptId) as { total: number };
-  db.prepare(`UPDATE assessment_attempts SET score = ?, status = 'graded' WHERE id = ?`).run(sumRow.total, req.params.attemptId);
+  const sumRow = (await db.prepare('SELECT COALESCE(SUM(awarded_marks), 0) as total FROM student_answers WHERE attempt_id = ?').get(req.params.attemptId)) as { total: number };
+  await db.prepare(`UPDATE assessment_attempts SET score = ?, status = 'graded' WHERE id = ?`).run(sumRow.total, req.params.attemptId);
   res.json({ ok: true, totalScore: sumRow.total });
-});
+}));
 
 // ===== ASSIGNMENTS & SUBMISSIONS =====
-assessmentsRouter.get('/assignments', requireAuth, (req, res) => {
+assessmentsRouter.get('/assignments', requireAuth, asyncHandler(async (req, res) => {
   const u = req.user!;
   if (u.role === 'student') {
-    const rows = db.prepare(`
+    const rows = await db.prepare(`
       SELECT a.*, c.title as course_title, c.code as course_code, u.full_name as teacher_name,
              s.id as submission_id, s.status as submission_status, s.marks_awarded, s.feedback, s.submitted_at, s.submission_text, s.attachment_name
       FROM assignments a
@@ -461,7 +468,7 @@ assessmentsRouter.get('/assignments', requireAuth, (req, res) => {
     res.json({ assignments: rows });
     return;
   }
-  const rows = db.prepare(`
+  const rows = await db.prepare(`
     SELECT a.*, c.title as course_title, u.full_name as teacher_name,
            (SELECT COUNT(*) FROM assignment_submissions s WHERE s.assignment_id = a.id) as submission_count,
            (SELECT COUNT(*) FROM assignment_submissions s WHERE s.assignment_id = a.id AND s.status IN ('submitted','submitted_late','under_review')) as pending_grading_count
@@ -472,9 +479,9 @@ assessmentsRouter.get('/assignments', requireAuth, (req, res) => {
     ORDER BY a.created_at DESC
   `).all(u.school_id);
   res.json({ assignments: rows });
-});
+}));
 
-assessmentsRouter.post('/assignments', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
+assessmentsRouter.post('/assignments', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
   const schema = z.object({
     courseId: z.string().min(1),
     title: z.string().trim().min(3).max(160),
@@ -493,23 +500,23 @@ assessmentsRouter.post('/assignments', requireAuth, requireRole('teacher', 'scho
   }
   const d = parsed.data;
   const id = newId('asg');
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO assignments (id, school_id, course_id, teacher_id, title, instructions, accepted_formats, opening_date, deadline, total_marks, allow_late_submission, allow_resubmission, status)
     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?)
   `).run(id, req.user!.school_id, d.courseId, req.user!.id, d.title, d.instructions, d.acceptedFormats, d.deadline, d.totalMarks, d.allowLateSubmission ? 1 : 0, d.allowResubmission ? 1 : 0, d.status);
   if (d.status === 'published') {
-    const enrolled = db.prepare('SELECT student_id FROM course_enrollments WHERE course_id = ?').all(d.courseId) as Array<{ student_id: string }>;
+    const enrolled = (await db.prepare('SELECT student_id FROM course_enrollments WHERE course_id = ?').all(d.courseId)) as Array<{ student_id: string }>;
     for (const e of enrolled) {
       const nid = newId('ntf');
-      db.prepare(`INSERT INTO notifications (id, school_id, user_id, category, title, message, link_section) VALUES (?, ?, ?, 'assignment', 'New Assignment Published', ?, 'assignments')`).run(nid, req.user!.school_id, e.student_id, `${d.title} is due ${d.deadline.slice(0, 10)}.`);
+      await db.prepare(`INSERT INTO notifications (id, school_id, user_id, category, title, message, link_section) VALUES (?, ?, ?, 'assignment', 'New Assignment Published', ?, 'assignments')`).run(nid, req.user!.school_id, e.student_id, `${d.title} is due ${d.deadline.slice(0, 10)}.`);
       pushUserNotification(e.student_id, { id: nid, title: 'New Assignment Published', message: d.title, category: 'assignment', link_section: 'assignments' });
     }
   }
   res.status(201).json({ ok: true, id });
-});
+}));
 
-assessmentsRouter.post('/assignments/:id/submit', requireAuth, requireRole('student'), (req, res) => {
-  const assignment = db.prepare('SELECT * FROM assignments WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id) as Record<string, unknown> | undefined;
+assessmentsRouter.post('/assignments/:id/submit', requireAuth, requireRole('student'), asyncHandler(async (req, res) => {
+  const assignment = (await db.prepare('SELECT * FROM assignments WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id)) as Record<string, unknown> | undefined;
   if (!assignment) {
     res.status(404).json({ error: 'Assignment not found.' });
     return;
@@ -519,7 +526,7 @@ assessmentsRouter.post('/assignments/:id/submit', requireAuth, requireRole('stud
     res.status(403).json({ error: 'The deadline has passed and late submissions are not permitted.' });
     return;
   }
-  const existing = db.prepare('SELECT id FROM assignment_submissions WHERE assignment_id = ? AND student_id = ?').get(req.params.id, req.user!.id) as { id: string } | undefined;
+  const existing = (await db.prepare('SELECT id FROM assignment_submissions WHERE assignment_id = ? AND student_id = ?').get(req.params.id, req.user!.id)) as { id: string } | undefined;
   if (existing && Number(assignment.allow_resubmission) !== 1) {
     res.status(409).json({ error: 'You have already submitted and resubmission is disabled.' });
     return;
@@ -535,25 +542,24 @@ assessmentsRouter.post('/assignments/:id/submit', requireAuth, requireRole('stud
   }
   const status = isLate ? 'submitted_late' : 'submitted';
   if (existing) {
-    db.prepare(`UPDATE assignment_submissions SET submission_text = ?, attachment_name = ?, submitted_at = datetime('now'), is_late = ?, status = ? WHERE id = ?`).run(
+    await db.prepare(`UPDATE assignment_submissions SET submission_text = ?, attachment_name = ?, submitted_at = datetime('now'), is_late = ?, status = ? WHERE id = ?`).run(
       parsed.data.submissionText, parsed.data.attachmentName, isLate ? 1 : 0, status, existing.id
     );
   } else {
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO assignment_submissions (id, assignment_id, student_id, submission_text, attachment_name, is_late, status)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(newId('subm'), req.params.id, req.user!.id, parsed.data.submissionText, parsed.data.attachmentName, isLate ? 1 : 0, status);
   }
-  // Notify teacher
   const nid = newId('ntf');
-  db.prepare(`INSERT INTO notifications (id, school_id, user_id, category, title, message, link_section) VALUES (?, ?, ?, 'submission', 'Assignment Submitted', ?, 'assignments')`).run(
+  await db.prepare(`INSERT INTO notifications (id, school_id, user_id, category, title, message, link_section) VALUES (?, ?, ?, 'submission', 'Assignment Submitted', ?, 'assignments')`).run(
     nid, req.user!.school_id, String(assignment.teacher_id), `${req.user!.full_name} submitted ${assignment.title}.`
   );
   res.json({ ok: true, status, message: isLate ? 'Assignment submitted (marked as late).' : 'Assignment submitted successfully.' });
-});
+}));
 
-assessmentsRouter.get('/assignments/:id/submissions', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
-  const rows = db.prepare(`
+assessmentsRouter.get('/assignments/:id/submissions', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
+  const rows = await db.prepare(`
     SELECT s.*, u.full_name as student_name, u.identifier_code, a.total_marks, a.title as assignment_title
     FROM assignment_submissions s
     JOIN assignments a ON a.id = s.assignment_id
@@ -562,14 +568,14 @@ assessmentsRouter.get('/assignments/:id/submissions', requireAuth, requireRole('
     ORDER BY s.submitted_at DESC
   `).all(req.params.id, req.user!.school_id);
   res.json({ submissions: rows });
-});
+}));
 
-assessmentsRouter.post('/submissions/:id/grade', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
-  const sub = db.prepare(`
+assessmentsRouter.post('/submissions/:id/grade', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
+  const sub = (await db.prepare(`
     SELECT s.*, a.school_id, a.total_marks, a.title FROM assignment_submissions s
     JOIN assignments a ON a.id = s.assignment_id
     WHERE s.id = ?
-  `).get(req.params.id) as Record<string, unknown> | undefined;
+  `).get(req.params.id)) as Record<string, unknown> | undefined;
   if (!sub || sub.school_id !== req.user!.school_id) {
     res.status(404).json({ error: 'Submission not found.' });
     return;
@@ -583,21 +589,21 @@ assessmentsRouter.post('/submissions/:id/grade', requireAuth, requireRole('teach
     res.status(400).json({ error: `Marks must be between 0 and ${sub.total_marks}.` });
     return;
   }
-  db.prepare(`
+  await db.prepare(`
     UPDATE assignment_submissions
     SET marks_awarded = ?, feedback = ?, status = 'graded', graded_by = ?, graded_at = datetime('now')
     WHERE id = ?
   `).run(parsed.data.marksAwarded, parsed.data.feedback, req.user!.id, req.params.id);
   const nid = newId('ntf');
-  db.prepare(`INSERT INTO notifications (id, school_id, user_id, category, title, message, link_section) VALUES (?, ?, ?, 'result', 'Assignment Graded', ?, 'assignments')`).run(
+  await db.prepare(`INSERT INTO notifications (id, school_id, user_id, category, title, message, link_section) VALUES (?, ?, ?, 'result', 'Assignment Graded', ?, 'assignments')`).run(
     nid, req.user!.school_id, String(sub.student_id), `Your work on "${sub.title}" received ${parsed.data.marksAwarded}/${sub.total_marks}.`
   );
   res.json({ ok: true });
-});
+}));
 
 // ===== GRADING POLICIES =====
-assessmentsRouter.get('/grading-policies', requireAuth, (req, res) => {
-  const policies = db.prepare('SELECT * FROM grading_policies WHERE school_id = ? ORDER BY is_active DESC').all(req.user!.school_id) as Array<Record<string, unknown>>;
+assessmentsRouter.get('/grading-policies', requireAuth, asyncHandler(async (req, res) => {
+  const policies = (await db.prepare('SELECT * FROM grading_policies WHERE school_id = ? ORDER BY is_active DESC').all(req.user!.school_id)) as Array<Record<string, unknown>>;
   res.json({
     policies: policies.map((p) => ({
       ...p,
@@ -605,9 +611,9 @@ assessmentsRouter.get('/grading-policies', requireAuth, (req, res) => {
       assessment_weightings: JSON.parse(String(p.assessment_weightings || '{}')),
     })),
   });
-});
+}));
 
-assessmentsRouter.post('/grading-policies', requireAuth, requireRole('school_admin'), (req, res) => {
+assessmentsRouter.post('/grading-policies', requireAuth, requireRole('school_admin'), asyncHandler(async (req, res) => {
   const schema = z.object({
     name: z.string().trim().min(2).max(120),
     assignment: z.number().min(0).max(100),
@@ -626,9 +632,9 @@ assessmentsRouter.post('/grading-policies', requireAuth, requireRole('school_adm
     res.status(400).json({ error: `Assessment weightings must sum to exactly 100% (currently ${sum}%).` });
     return;
   }
-  db.prepare('UPDATE grading_policies SET is_active = 0 WHERE school_id = ?').run(req.user!.school_id);
+  await db.prepare('UPDATE grading_policies SET is_active = 0 WHERE school_id = ?').run(req.user!.school_id);
   const id = newId('gp');
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO grading_policies (id, school_id, name, grading_scale, assessment_weightings, pass_mark, is_active)
     VALUES (?, ?, ?, ?, ?, ?, 1)
   `).run(
@@ -645,15 +651,15 @@ assessmentsRouter.post('/grading-policies', requireAuth, requireRole('school_adm
     JSON.stringify({ assignment: parsed.data.assignment, test: parsed.data.test, midterm: parsed.data.midterm, final_exam: parsed.data.final_exam }),
     parsed.data.passMark
   );
-  recordAudit(req.user!, 'grading_policy.updated', 'grading_policy', id, '', parsed.data.name, 'Weightings validated at 100%');
+  await recordAudit(req.user!, 'grading_policy.updated', 'grading_policy', id, '', parsed.data.name, 'Weightings validated at 100%');
   res.status(201).json({ ok: true, id });
-});
+}));
 
 // ===== RESULTS APPROVAL WORKFLOW & AUDIT LOGS =====
-assessmentsRouter.get('/results', requireAuth, (req, res) => {
+assessmentsRouter.get('/results', requireAuth, asyncHandler(async (req, res) => {
   const u = req.user!;
   if (u.role === 'student') {
-    const results = db.prepare(`
+    const results = await db.prepare(`
       SELECT r.*, c.title as subject_name, c.code as subject_code, u.full_name as student_name, u.identifier_code,
              cl.name as class_name
       FROM student_results r
@@ -667,7 +673,7 @@ assessmentsRouter.get('/results', requireAuth, (req, res) => {
     return;
   }
   if (u.role === 'parent') {
-    const linked = db.prepare('SELECT student_id FROM parent_student_links WHERE parent_id = ? AND school_id = ?').all(u.id, u.school_id) as Array<{ student_id: string }>;
+    const linked = (await db.prepare('SELECT student_id FROM parent_student_links WHERE parent_id = ? AND school_id = ?').all(u.id, u.school_id)) as Array<{ student_id: string }>;
     const allowedIds = linked.map((l) => l.student_id);
     const reqStudent = req.query.studentId ? String(req.query.studentId) : null;
     const targetId = reqStudent && allowedIds.includes(reqStudent) ? reqStudent : allowedIds[0];
@@ -675,7 +681,7 @@ assessmentsRouter.get('/results', requireAuth, (req, res) => {
       res.json({ results: [] });
       return;
     }
-    const results = db.prepare(`
+    const results = await db.prepare(`
       SELECT r.*, c.title as subject_name, c.code as subject_code, u.full_name as student_name, u.identifier_code, cl.name as class_name
       FROM student_results r
       JOIN courses c ON c.id = r.subject_id
@@ -687,7 +693,7 @@ assessmentsRouter.get('/results', requireAuth, (req, res) => {
     res.json({ results });
     return;
   }
-  const results = db.prepare(`
+  const results = await db.prepare(`
     SELECT r.*, c.title as subject_name, c.code as subject_code, u.full_name as student_name, u.identifier_code, cl.name as class_name
     FROM student_results r
     JOIN courses c ON c.id = r.subject_id
@@ -697,9 +703,9 @@ assessmentsRouter.get('/results', requireAuth, (req, res) => {
     ORDER BY r.updated_at DESC
   `).all(u.school_id);
   res.json({ results });
-});
+}));
 
-assessmentsRouter.post('/results/save', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
+assessmentsRouter.post('/results/save', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
   const schema = z.object({
     id: z.string().optional(),
     studentId: z.string().min(1),
@@ -718,10 +724,10 @@ assessmentsRouter.post('/results/save', requireAuth, requireRole('teacher', 'sch
   }
   const d = parsed.data;
   const total = Math.round((d.assignmentScore + d.testScore + d.midtermScore + d.examScore) * 10) / 10;
-  const { grade, remark } = computeGrade(req.user!.school_id!, total);
+  const { grade, remark } = await computeGrade(req.user!.school_id!, total);
 
   if (d.id) {
-    const existing = db.prepare('SELECT * FROM student_results WHERE id = ? AND school_id = ?').get(d.id, req.user!.school_id) as Record<string, unknown> | undefined;
+    const existing = (await db.prepare('SELECT * FROM student_results WHERE id = ? AND school_id = ?').get(d.id, req.user!.school_id)) as Record<string, unknown> | undefined;
     if (!existing) {
       res.status(404).json({ error: 'Result record not found.' });
       return;
@@ -739,7 +745,7 @@ assessmentsRouter.post('/results/save', requireAuth, requireRole('teacher', 'sch
         res.status(400).json({ error: 'A clear reason (at least 5 characters) is mandatory when modifying published results.' });
         return;
       }
-      db.prepare(`
+      await db.prepare(`
         INSERT INTO result_audit_logs (id, school_id, result_id, changed_by, previous_value, new_value, reason)
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(
@@ -752,7 +758,7 @@ assessmentsRouter.post('/results/save', requireAuth, requireRole('teacher', 'sch
         d.reason
       );
     }
-    db.prepare(`
+    await db.prepare(`
       UPDATE student_results
       SET assignment_score = ?, test_score = ?, midterm_score = ?, exam_score = ?, total_score = ?, grade = ?, remarks = ?, teacher_comment = ?, updated_at = datetime('now')
       WHERE id = ?
@@ -762,16 +768,16 @@ assessmentsRouter.post('/results/save', requireAuth, requireRole('teacher', 'sch
   }
 
   const id = newId('res');
-  const student = db.prepare('SELECT class_id FROM users WHERE id = ? AND school_id = ?').get(d.studentId, req.user!.school_id) as { class_id: string | null } | undefined;
-  db.prepare(`
+  const student = (await db.prepare('SELECT class_id FROM users WHERE id = ? AND school_id = ?').get(d.studentId, req.user!.school_id)) as { class_id: string | null } | undefined;
+  await db.prepare(`
     INSERT INTO student_results (id, school_id, student_id, class_id, subject_id, assignment_score, test_score, midterm_score, exam_score, total_score, grade, remarks, teacher_comment, status)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'marking_in_progress')
   `).run(id, req.user!.school_id, d.studentId, student?.class_id || null, d.subjectId, d.assignmentScore, d.testScore, d.midtermScore, d.examScore, total, grade, remark, d.teacherComment);
   res.status(201).json({ ok: true, id, total, grade, remark });
-});
+}));
 
-assessmentsRouter.post('/results/:id/transition', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
-  const result = db.prepare('SELECT * FROM student_results WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id) as Record<string, unknown> | undefined;
+assessmentsRouter.post('/results/:id/transition', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
+  const result = (await db.prepare('SELECT * FROM student_results WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id)) as Record<string, unknown> | undefined;
   if (!result) {
     res.status(404).json({ error: 'Result record not found.' });
     return;
@@ -788,7 +794,7 @@ assessmentsRouter.post('/results/:id/transition', requireAuth, requireRole('teac
   }
 
   if (target === 'published') {
-    const policy = db.prepare('SELECT assessment_weightings FROM grading_policies WHERE school_id = ? AND is_active = 1 LIMIT 1').get(req.user!.school_id) as { assessment_weightings: string } | undefined;
+    const policy = (await db.prepare('SELECT assessment_weightings FROM grading_policies WHERE school_id = ? AND is_active = 1 LIMIT 1').get(req.user!.school_id)) as { assessment_weightings: string } | undefined;
     if (policy) {
       const w = JSON.parse(policy.assessment_weightings) as Record<string, number>;
       const sum = Object.values(w).reduce((a, b) => a + Number(b || 0), 0);
@@ -800,7 +806,7 @@ assessmentsRouter.post('/results/:id/transition', requireAuth, requireRole('teac
   }
 
   const prev = String(result.status);
-  db.prepare(`
+  await db.prepare(`
     UPDATE student_results
     SET status = ?,
         approved_by = CASE WHEN ? IN ('approved','published') THEN ? ELSE approved_by END,
@@ -809,20 +815,20 @@ assessmentsRouter.post('/results/:id/transition', requireAuth, requireRole('teac
     WHERE id = ?
   `).run(target, target, req.user!.id, target, req.params.id);
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO result_audit_logs (id, school_id, result_id, changed_by, previous_value, new_value, reason)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(newId('ral'), req.user!.school_id, req.params.id, req.user!.id, prev, target, reason || `Transitioned to ${target}`);
 
   if (target === 'published') {
     const nid = newId('ntf');
-    db.prepare(`INSERT INTO notifications (id, school_id, user_id, category, title, message, link_section) VALUES (?, ?, ?, 'result', 'Result Published', 'An approved academic result has been published to your portal.', 'results')`).run(nid, req.user!.school_id, String(result.student_id));
+    await db.prepare(`INSERT INTO notifications (id, school_id, user_id, category, title, message, link_section) VALUES (?, ?, ?, 'result', 'Result Published', 'An approved academic result has been published to your portal.', 'results')`).run(nid, req.user!.school_id, String(result.student_id));
   }
   res.json({ ok: true, status: target });
-});
+}));
 
-assessmentsRouter.get('/results/:id/audit-logs', requireAuth, requireRole('teacher', 'school_admin'), (req, res) => {
-  const logs = db.prepare(`
+assessmentsRouter.get('/results/:id/audit-logs', requireAuth, requireRole('teacher', 'school_admin'), asyncHandler(async (req, res) => {
+  const logs = await db.prepare(`
     SELECT l.*, u.full_name as changed_by_name
     FROM result_audit_logs l
     JOIN users u ON u.id = l.changed_by
@@ -830,19 +836,19 @@ assessmentsRouter.get('/results/:id/audit-logs', requireAuth, requireRole('teach
     ORDER BY l.changed_at DESC
   `).all(req.params.id, req.user!.school_id);
   res.json({ logs });
-});
+}));
 
 // ===== REPORT CARDS =====
-assessmentsRouter.get('/report-cards', requireAuth, (req, res) => {
+assessmentsRouter.get('/report-cards', requireAuth, asyncHandler(async (req, res) => {
   const u = req.user!;
   let studentId = u.id;
   if (u.role === 'parent') {
-    const linked = db.prepare('SELECT student_id FROM parent_student_links WHERE parent_id = ? AND school_id = ?').all(u.id, u.school_id) as Array<{ student_id: string }>;
+    const linked = (await db.prepare('SELECT student_id FROM parent_student_links WHERE parent_id = ? AND school_id = ?').all(u.id, u.school_id)) as Array<{ student_id: string }>;
     const reqId = req.query.studentId ? String(req.query.studentId) : '';
     studentId = reqId && linked.some((l) => l.student_id === reqId) ? reqId : linked[0]?.student_id || '';
   }
   if (u.role === 'student' || u.role === 'parent') {
-    const cards = db.prepare(`
+    const cards = await db.prepare(`
       SELECT rc.*, u.full_name as student_name, u.identifier_code, cl.name as class_name,
              sc.school_name, sc.address as school_address, sc.report_primary_color
       FROM report_cards rc
@@ -855,7 +861,7 @@ assessmentsRouter.get('/report-cards', requireAuth, (req, res) => {
     res.json({ reportCards: cards });
     return;
   }
-  const cards = db.prepare(`
+  const cards = await db.prepare(`
     SELECT rc.*, u.full_name as student_name, u.identifier_code, cl.name as class_name,
            sc.school_name, sc.address as school_address, sc.report_primary_color
     FROM report_cards rc
@@ -866,32 +872,32 @@ assessmentsRouter.get('/report-cards', requireAuth, (req, res) => {
     ORDER BY rc.generated_at DESC
   `).all(u.school_id);
   res.json({ reportCards: cards });
-});
+}));
 
-assessmentsRouter.post('/report-cards/generate', requireAuth, requireRole('school_admin'), (req, res) => {
+assessmentsRouter.post('/report-cards/generate', requireAuth, requireRole('school_admin'), asyncHandler(async (req, res) => {
   const studentId = String(req.body?.studentId || '');
   const teacherComment = String(req.body?.teacherComment || 'Good academic effort this term.');
   const principalComment = String(req.body?.principalComment || 'Satisfactory conduct and steady progress.');
-  const results = db.prepare(`
+  const results = (await db.prepare(`
     SELECT total_score FROM student_results
     WHERE school_id = ? AND student_id = ? AND status IN ('approved','published','locked')
-  `).all(req.user!.school_id, studentId) as Array<{ total_score: number }>;
+  `).all(req.user!.school_id, studentId)) as Array<{ total_score: number }>;
   if (results.length === 0) {
     res.status(400).json({ error: 'No approved or published results found for this student.' });
     return;
   }
-  const avg = Math.round((results.reduce((a, b) => a + b.total_score, 0) / results.length) * 10) / 10;
-  const { grade } = computeGrade(req.user!.school_id!, avg);
-  const att = db.prepare(`
+  const avg = Math.round((results.reduce((a, b) => a + Number(b.total_score), 0) / results.length) * 10) / 10;
+  const { grade } = await computeGrade(req.user!.school_id!, avg);
+  const att = (await db.prepare(`
     SELECT COUNT(*) as total, SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) as present,
            SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) as late, SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) as absent
     FROM attendance_records WHERE school_id = ? AND student_id = ?
-  `).get(req.user!.school_id, studentId) as { total: number; present: number; late: number; absent: number };
+  `).get(req.user!.school_id, studentId)) as { total: number; present: number; late: number; absent: number };
   const attSummary = `${att.present || 0}/${att.total || 0} Present · ${att.late || 0} Late · ${att.absent || 0} Absent`;
   const id = newId('rc');
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO report_cards (id, school_id, student_id, average_score, overall_grade, attendance_summary, teacher_comment, principal_comment, status)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published')
   `).run(id, req.user!.school_id, studentId, avg, grade, attSummary, teacherComment, principalComment);
   res.status(201).json({ ok: true, id, averageScore: avg, overallGrade: grade });
-});
+}));

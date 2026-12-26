@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Request, Response, NextFunction } from 'express';
+import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { db, newId } from './db.ts';
 
 export type UserRole = 'student' | 'teacher' | 'parent' | 'school_admin' | 'global_admin';
@@ -32,36 +32,55 @@ declare global {
   }
 }
 
+export function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void
+): RequestHandler {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
 export function hashToken(raw: string): string {
   return crypto.createHash('sha256').update(raw).digest('hex');
 }
 
-export function createSession(userId: string, twoFactorVerified: boolean, ip = '', ua = ''): { token: string; expiresAt: string; sessionId: string } {
+export async function createSession(
+  userId: string,
+  twoFactorVerified: boolean,
+  ip = '',
+  ua = ''
+): Promise<{ token: string; expiresAt: string; sessionId: string }> {
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(token);
   const sessionId = newId('ses');
   const expiresAt = new Date(Date.now() + 24 * 3600_000).toISOString();
-  db.prepare(`
-    INSERT INTO sessions (id, token_hash, user_id, two_factor_verified, ip_address, user_agent, expires_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(sessionId, tokenHash, userId, twoFactorVerified ? 1 : 0, ip, ua.slice(0, 200), expiresAt);
+  await db
+    .prepare(`
+      INSERT INTO sessions (id, token_hash, user_id, two_factor_verified, ip_address, user_agent, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `)
+    .run(sessionId, tokenHash, userId, twoFactorVerified ? 1 : 0, ip, ua.slice(0, 200), expiresAt);
   return { token, expiresAt, sessionId };
 }
 
-export function getUserByToken(rawToken: string | undefined): { user: AuthUser; sessionId: string; twoFactorVerified: boolean } | null {
+export async function getUserByToken(
+  rawToken: string | undefined
+): Promise<{ user: AuthUser; sessionId: string; twoFactorVerified: boolean } | null> {
   if (!rawToken) return null;
   const tokenHash = hashToken(rawToken);
-  const row = db.prepare(`
-    SELECT s.id as session_id, s.two_factor_verified, s.expires_at, s.revoked_at,
-           u.id, u.school_id, u.full_name, u.email, u.phone, u.avatar_url, u.role,
-           u.admin_role_id, u.identifier_code, u.department_name, u.class_id, u.designation,
-           u.account_status, u.two_factor_enabled,
-           sc.school_name, COALESCE(sc.timezone, 'Africa/Lagos') as timezone
-    FROM sessions s
-    JOIN users u ON u.id = s.user_id
-    LEFT JOIN schools sc ON sc.id = u.school_id
-    WHERE s.token_hash = ?
-  `).get(tokenHash) as Record<string, unknown> | undefined;
+  const row = (await db
+    .prepare(`
+      SELECT s.id as session_id, s.two_factor_verified, s.expires_at, s.revoked_at,
+             u.id, u.school_id, u.full_name, u.email, u.phone, u.avatar_url, u.role,
+             u.admin_role_id, u.identifier_code, u.department_name, u.class_id, u.designation,
+             u.account_status, u.two_factor_enabled,
+             sc.school_name, COALESCE(sc.timezone, 'Africa/Lagos') as timezone
+      FROM sessions s
+      JOIN users u ON u.id = s.user_id
+      LEFT JOIN schools sc ON sc.id = u.school_id
+      WHERE s.token_hash = ?
+    `)
+    .get(tokenHash)) as Record<string, unknown> | undefined;
 
   if (!row) return null;
   if (row.revoked_at) return null;
@@ -100,14 +119,17 @@ export function extractBearer(req: Request): string | undefined {
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   const token = extractBearer(req);
-  const found = getUserByToken(token);
-  if (!found || !found.twoFactorVerified) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
-    return;
-  }
-  req.user = found.user;
-  req.sessionId = found.sessionId;
-  next();
+  getUserByToken(token)
+    .then((found) => {
+      if (!found || !found.twoFactorVerified) {
+        res.status(401).json({ error: 'Authentication required. Please sign in.' });
+        return;
+      }
+      req.user = found.user;
+      req.sessionId = found.sessionId;
+      next();
+    })
+    .catch(next);
 }
 
 export function requireRole(...roles: UserRole[]) {
@@ -131,8 +153,10 @@ export function resolveSchoolId(user: AuthUser, querySchoolId?: string): string 
   return user.school_id;
 }
 
-export function isFeatureEnabledForSchool(featureName: string, schoolId: string | null): boolean {
-  const flag = db.prepare('SELECT enabled, scope, plan_ids, school_ids FROM feature_flags WHERE feature_name = ?').get(featureName) as
+export async function isFeatureEnabledForSchool(featureName: string, schoolId: string | null): Promise<boolean> {
+  const flag = (await db
+    .prepare('SELECT enabled, scope, plan_ids, school_ids FROM feature_flags WHERE feature_name = ?')
+    .get(featureName)) as
     | { enabled: number; scope: string; plan_ids: string; school_ids: string }
     | undefined;
   if (!flag) return true;
@@ -144,7 +168,9 @@ export function isFeatureEnabledForSchool(featureName: string, schoolId: string 
     return ids.includes(schoolId);
   }
   if (flag.scope === 'selected_plans') {
-    const sub = db.prepare(`SELECT plan_id FROM subscriptions WHERE school_id = ? ORDER BY created_at DESC LIMIT 1`).get(schoolId) as { plan_id: string } | undefined;
+    const sub = (await db
+      .prepare(`SELECT plan_id FROM subscriptions WHERE school_id = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(schoolId)) as { plan_id: string } | undefined;
     if (!sub) return false;
     const planIds = JSON.parse(flag.plan_ids || '[]') as string[];
     return planIds.includes(sub.plan_id);
@@ -152,7 +178,7 @@ export function isFeatureEnabledForSchool(featureName: string, schoolId: string 
   return true;
 }
 
-export function recordAudit(
+export async function recordAudit(
   user: AuthUser | null,
   action: string,
   resourceType: string,
@@ -161,22 +187,24 @@ export function recordAudit(
   newValue = '',
   reason = '',
   schoolId?: string | null
-): void {
-  db.prepare(`
-    INSERT INTO audit_logs (id, school_id, administrator_id, administrator_name, action, resource_type, resource_id, previous_value, new_value, reason)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    newId('aud'),
-    schoolId !== undefined ? schoolId : user?.school_id ?? null,
-    user?.id ?? null,
-    user?.full_name ?? 'System',
-    action,
-    resourceType,
-    resourceId,
-    typeof previousValue === 'string' ? previousValue : JSON.stringify(previousValue),
-    typeof newValue === 'string' ? newValue : JSON.stringify(newValue),
-    reason
-  );
+): Promise<void> {
+  await db
+    .prepare(`
+      INSERT INTO audit_logs (id, school_id, administrator_id, administrator_name, action, resource_type, resource_id, previous_value, new_value, reason)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    .run(
+      newId('aud'),
+      schoolId !== undefined ? schoolId : user?.school_id ?? null,
+      user?.id ?? null,
+      user?.full_name ?? 'System',
+      action,
+      resourceType,
+      resourceId,
+      typeof previousValue === 'string' ? previousValue : JSON.stringify(previousValue),
+      typeof newValue === 'string' ? newValue : JSON.stringify(newValue),
+      reason
+    );
 }
 
 // Simple in-memory sliding-window rate limiter per IP + bucket

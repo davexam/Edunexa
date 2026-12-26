@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Send, Search, Flag, Trash2, Reply, X, MessageSquare } from 'lucide-react';
-import { api, createWsUrl, getAuthToken } from '../lib/api';
+import { api } from '../lib/api';
 import type { UserProfile } from '../types';
 import { EmptyState } from './ui';
 
@@ -38,10 +38,10 @@ export function ChatRoomsPanel({
   const [text, setText] = useState('');
   const [search, setSearch] = useState('');
   const [replyTo, setReplyTo] = useState<ChatMsg | null>(null);
-  const [connected, setConnected] = useState(false);
-  const wsRef = useRef<WebSocket | null>(null);
+  const [synced, setSynced] = useState(true);
+  const [sending, setSending] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const activeRoomRef = useRef<string | null>(null);
+  const prevCountRef = useRef<number>(0);
 
   useEffect(() => {
     api<{ rooms: ChatRoom[] }>('/chat/rooms')
@@ -49,62 +49,77 @@ export function ChatRoomsPanel({
         setRooms(res.rooms || []);
         if (res.rooms?.length > 0) setActiveRoom(res.rooms[0]);
       })
-      .catch(() => undefined);
-
-    const ws = new WebSocket(createWsUrl());
-    wsRef.current = ws;
-    ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token: getAuthToken() }));
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (msg.type === 'auth:ok') {
-          setConnected(true);
-          if (activeRoomRef.current) {
-            ws.send(JSON.stringify({ type: 'chat:join', roomId: activeRoomRef.current }));
-          }
-        } else if (msg.type === 'chat:message' && msg.roomId === activeRoomRef.current) {
-          setMessages((prev) => [...prev, msg.message]);
-        } else if (msg.type === 'chat:deleted' && msg.roomId === activeRoomRef.current) {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === msg.messageId ? { ...m, message: '[Message removed]', deleted_at: new Date().toISOString() } : m))
-          );
-        }
-      } catch {
-        // Ignore
-      }
-    };
-    ws.onclose = () => setConnected(false);
-    return () => ws.close();
+      .catch(() => setSynced(false));
   }, []);
 
   useEffect(() => {
     if (!activeRoom) return;
-    activeRoomRef.current = activeRoom.id;
-    api<{ messages: ChatMsg[] }>(`/chat/rooms/${activeRoom.id}/messages`)
-      .then((res) => setMessages(res.messages || []))
-      .catch(() => undefined);
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'chat:join', roomId: activeRoom.id }));
+    let cancelled = false;
+    const roomId = activeRoom.id;
+
+    async function loadMessages() {
+      if (document.hidden) return;
+      try {
+        const res = await api<{ messages: ChatMsg[] }>(`/chat/rooms/${roomId}/messages`);
+        if (!cancelled) {
+          setMessages(res.messages || []);
+          setSynced(true);
+        }
+      } catch {
+        if (!cancelled) setSynced(false);
+      }
     }
+
+    loadMessages();
+    const timer = window.setInterval(loadMessages, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [activeRoom]);
 
   useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    if (messages.length !== prevCountRef.current) {
+      prevCountRef.current = messages.length;
+      if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
   }, [messages]);
 
-  function send(e: React.FormEvent) {
+  async function send(e: React.FormEvent) {
     e.preventDefault();
-    if (!activeRoom || !text.trim() || wsRef.current?.readyState !== WebSocket.OPEN) return;
-    wsRef.current.send(
-      JSON.stringify({
-        type: 'chat:send',
-        roomId: activeRoom.id,
-        message: text.trim(),
-        replyToId: replyTo?.id || null,
-      })
-    );
-    setText('');
-    setReplyTo(null);
+    if (!activeRoom || !text.trim() || sending) return;
+    const payload = {
+      message: text.trim(),
+      replyToId: replyTo?.id || null,
+    };
+    setSending(true);
+    try {
+      const res = await api<{ ok: boolean; message: ChatMsg }>(`/chat/rooms/${activeRoom.id}/messages`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (res.message) {
+        setMessages((prev) => (prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]));
+      }
+      setText('');
+      setReplyTo(null);
+      setSynced(true);
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to send message.');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function deleteMsg(id: string) {
+    try {
+      await api(`/chat/messages/${id}`, { method: 'DELETE' });
+      setMessages((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, message: '[Message removed]', deleted_at: new Date().toISOString() } : m))
+      );
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to delete message.');
+    }
   }
 
   async function report(id: string) {
@@ -133,7 +148,7 @@ export function ChatRoomsPanel({
       <div className="md:col-span-4 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 flex flex-col">
         <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800">
           <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Authorized Rooms</h3>
-          <p className="text-[11px] text-slate-500 mt-0.5">{connected ? 'Real-time connected' : 'Connecting...'}</p>
+          <p className="text-[11px] text-slate-500 mt-0.5">{synced ? 'Live sync active' : 'Reconnecting...'}</p>
         </div>
         <div className="divide-y divide-slate-100 dark:divide-slate-800 overflow-y-auto">
           {rooms.map((r) => (
@@ -201,7 +216,7 @@ export function ChatRoomsPanel({
                     {(m.sender_id === user.id || ['teacher', 'school_admin', 'global_admin'].includes(user.role)) && !m.deleted_at && (
                       <button
                         type="button"
-                        onClick={() => wsRef.current?.send(JSON.stringify({ type: 'chat:delete', messageId: m.id }))}
+                        onClick={() => deleteMsg(m.id)}
                         className="hover:text-rose-600"
                         title="Delete"
                       >
@@ -242,7 +257,7 @@ export function ChatRoomsPanel({
             />
             <button
               type="submit"
-              disabled={!text.trim()}
+              disabled={!text.trim() || sending}
               className="rounded-lg bg-blue-600 px-4 text-white hover:bg-blue-700 disabled:opacity-50"
               aria-label="Send"
             >

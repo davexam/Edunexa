@@ -82,7 +82,3 @@ export function formatDuration(seconds: number): string {
   return `${sec}s`;
 }
 
-export function createWsUrl(): string {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}/ws`;
-}
