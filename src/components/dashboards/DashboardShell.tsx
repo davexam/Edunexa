@@ -9,12 +9,11 @@ import {
   ChevronLeft,
   ChevronRight,
   LogOut,
-  Sun,
-  Moon,
   Trash2,
   CheckCheck,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { ThemeToggle } from '../../lib/theme';
 import type { NotificationItem, UserProfile } from '../../types';
 import { BrandLogo } from '../ui';
 
@@ -32,7 +31,7 @@ export function DashboardShell({
   onLogout,
   children,
   showMessagesShortcut = false,
-  showThemeToggle = false,
+  showThemeToggle = true,
   sessionLabel = '2026/2027 · First Term',
 }: {
   user: UserProfile;
@@ -52,7 +51,6 @@ export function DashboardShell({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
-  const [isDark, setIsDark] = useState(false);
 
   async function loadNotifications() {
     try {
@@ -68,12 +66,6 @@ export function DashboardShell({
   }, [activeId]);
 
   const unreadCount = notifications.filter((n) => !n.is_read).length;
-
-  function toggleTheme() {
-    const next = !isDark;
-    setIsDark(next);
-    document.documentElement.classList.toggle('dark', next);
-  }
 
   async function markRead(id: string) {
     await api(`/notifications/${id}/read`, { method: 'POST' }).catch(() => undefined);
@@ -102,8 +94,8 @@ export function DashboardShell({
           collapsed ? 'w-[72px]' : 'w-[248px]'
         } print:hidden`}
       >
-        <div className="h-16 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-          {!collapsed && <BrandLogo className="h-8" onClick={() => onSelect(navItems[0]?.id || 'overview')} />}
+        <div className="min-h-[68px] py-2 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          {!collapsed && <BrandLogo className="h-9 max-w-[168px]" onClick={() => onSelect(navItems[0]?.id || 'overview')} />}
           <button
             type="button"
             onClick={() => setCollapsed((c) => !c)}
@@ -279,17 +271,7 @@ export function DashboardShell({
               </button>
             )}
 
-            {showThemeToggle && (
-              <button
-                type="button"
-                onClick={toggleTheme}
-                className="rounded-lg p-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                title={isDark ? 'Switch to Light mode' : 'Switch to Dark mode'}
-                aria-label="Toggle theme"
-              >
-                {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-              </button>
-            )}
+            {showThemeToggle && <ThemeToggle />}
 
             {/* Notifications */}
             <div className="relative">

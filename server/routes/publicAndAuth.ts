@@ -2,7 +2,19 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { db, hashPassword, newId, verifyPassword } from '../db.ts';
-import { asyncHandler, createSession, extractBearer, getUserByToken, rateLimit, recordAudit, requireAuth } from '../auth.ts';
+import {
+  asyncHandler,
+  buildOtpAuthUri,
+  createSession,
+  extractBearer,
+  generateBase32Secret,
+  getUserByToken,
+  rateLimit,
+  recordAudit,
+  requireAuth,
+  validatePasswordPolicy,
+  verifyMfaCode,
+} from '../auth.ts';
 
 export const publicAndAuthRouter = Router();
 
@@ -85,7 +97,7 @@ publicAndAuthRouter.post('/public/register-school', rateLimit('reg_school', 5, 6
     timezone: z.string().trim().min(2).max(80).optional().default('Africa/Lagos'),
     adminName: z.string().trim().min(2).max(120),
     adminEmail: z.string().trim().email(),
-    adminPassword: z.string().min(8).max(100),
+    adminPassword: z.string().min(10).max(128),
     planId: z.string().trim().default('plan_basic'),
     billingCycle: z.enum(['monthly', 'quarterly']).default('monthly'),
     studentCount: z.coerce.number().int().min(1).max(50000).default(100),
@@ -93,10 +105,15 @@ publicAndAuthRouter.post('/public/register-school', rateLimit('reg_school', 5, 6
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Please check your institution details and ensure password is at least 8 characters.' });
+    res.status(400).json({ error: 'Please check your institution details and ensure the administrator password meets the strength requirements.' });
     return;
   }
   const d = parsed.data;
+  const pwCheck = validatePasswordPolicy(d.adminPassword);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
+    return;
+  }
   const dupSchool = await db.prepare('SELECT id FROM schools WHERE LOWER(email) = LOWER(?)').get(d.schoolEmail);
   if (dupSchool) {
     res.status(409).json({ error: 'An institution with this email is already registered.' });
@@ -210,65 +227,8 @@ publicAndAuthRouter.post('/public/register-school', rateLimit('reg_school', 5, 6
 }));
 
 // ===== AUTH ROUTES =====
-publicAndAuthRouter.post('/auth/login', rateLimit('login', 25, 60_000), asyncHandler(async (req, res) => {
-  const schema = z.object({
-    email: z.string().trim().email(),
-    password: z.string().min(1),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Incorrect email or password.' });
-    return;
-  }
-
-  const user = (await db.prepare(`
-    SELECT u.*, sc.school_name, COALESCE(sc.timezone, 'Africa/Lagos') as timezone
-    FROM users u
-    LEFT JOIN schools sc ON sc.id = u.school_id
-    WHERE LOWER(u.email) = LOWER(?)
-  `).get(parsed.data.email)) as Record<string, unknown> | undefined;
-
-  if (!user) {
-    res.status(401).json({ error: 'Incorrect email or password.' });
-    return;
-  }
-
-  if (user.account_status !== 'active') {
-    res.status(403).json({
-      error: `This account is currently ${user.account_status}. Please contact your school administrator or support@edunexa.edu.`,
-    });
-    return;
-  }
-
-  if (user.locked_until && new Date(String(user.locked_until)).getTime() > Date.now()) {
-    res.status(423).json({
-      error: String(user.lock_reason || 'Account temporarily locked after repeated failed sign-in attempts. Please wait 15 minutes or contact support@edunexa.edu.'),
-    });
-    return;
-  }
-
-  const ok = verifyPassword(parsed.data.password, String(user.password_hash));
-  if (!ok) {
-    const nextAttempts = Number(user.failed_login_attempts || 0) + 1;
-    if (nextAttempts >= 5) {
-      const lockUntil = new Date(Date.now() + 15 * 60_000).toISOString();
-      const reason = 'Account temporarily locked after 5 failed sign-in attempts. Try again in 15 minutes or contact support@edunexa.edu.';
-      await db.prepare('UPDATE users SET failed_login_attempts = ?, locked_until = ?, lock_reason = ? WHERE id = ?').run(nextAttempts, lockUntil, reason, String(user.id));
-      res.status(423).json({ error: reason });
-      return;
-    }
-    await db.prepare('UPDATE users SET failed_login_attempts = ? WHERE id = ?').run(nextAttempts, String(user.id));
-    res.status(401).json({ error: 'Incorrect email or password.' });
-    return;
-  }
-
-  // Successful credentials check
-  await db.prepare(`UPDATE users SET failed_login_attempts = 0, locked_until = NULL, lock_reason = NULL, last_login = datetime('now') WHERE id = ?`).run(String(user.id));
-
-  const requires2fa = user.role === 'global_admin' && Number(user.two_factor_enabled) === 1;
-  const session = await createSession(String(user.id), !requires2fa, String(req.ip || ''), String(req.headers['user-agent'] || ''));
-
-  const safeUser = {
+function buildSafeUser(user: Record<string, unknown>) {
+  return {
     id: String(user.id),
     school_id: user.school_id ? String(user.school_id) : null,
     full_name: String(user.full_name),
@@ -282,29 +242,191 @@ publicAndAuthRouter.post('/auth/login', rateLimit('login', 25, 60_000), asyncHan
     designation: user.designation ? String(user.designation) : null,
     school_name: user.school_name ? String(user.school_name) : null,
     timezone: String(user.timezone || 'Africa/Lagos'),
+    two_factor_enabled: Number(user.two_factor_enabled || 0),
   };
+}
 
-  if (requires2fa) {
-    res.json({
-      requires2fa: true,
-      pendingToken: session.token,
-      message: 'Enter your 6-digit authenticator verification code to continue.',
-    });
-    return;
+async function handleCredentialVerification(
+  req: { ip?: string; headers: Record<string, unknown> },
+  email: string,
+  password: string,
+  portalScope: 'standard' | 'global_admin'
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const user = (await db.prepare(`
+    SELECT u.*, sc.school_name, COALESCE(sc.timezone, 'Africa/Lagos') as timezone
+    FROM users u
+    LEFT JOIN schools sc ON sc.id = u.school_id
+    WHERE LOWER(u.email) = LOWER(?)
+  `).get(email)) as Record<string, unknown> | undefined;
+
+  if (!user) {
+    return { status: 401, body: { error: 'Incorrect email or password.' } };
   }
 
-  await recordAudit(safeUser as never, 'auth.login', 'user', safeUser.id, '', 'Signed in', 'Password verified', safeUser.school_id);
-  res.json({
-    token: session.token,
-    expiresAt: session.expiresAt,
-    user: safeUser,
+  // Strictly separate Global Admin from the standard institutional login flow
+  if (portalScope === 'standard' && user.role === 'global_admin') {
+    return {
+      status: 403,
+      body: { error: 'Platform administrator accounts must sign in through the dedicated administrator portal.' },
+    };
+  }
+  if (portalScope === 'global_admin' && user.role !== 'global_admin') {
+    return {
+      status: 403,
+      body: { error: 'This portal is restricted to platform administrators. Please use the standard EduNexa sign-in page.' },
+    };
+  }
+
+  if (user.account_status !== 'active') {
+    return {
+      status: 403,
+      body: { error: `This account is currently ${user.account_status}. Please contact your school administrator or support@edunexa.dev.` },
+    };
+  }
+
+  if (user.locked_until && new Date(String(user.locked_until)).getTime() > Date.now()) {
+    const lockedUntil = String(user.locked_until);
+    const remainingSec = Math.max(1, Math.ceil((new Date(lockedUntil).getTime() - Date.now()) / 1000));
+    return {
+      status: 423,
+      body: {
+        error: String(user.lock_reason || 'Account temporarily locked after repeated failed sign-in attempts. Please wait 15 minutes or contact support@edunexa.dev.'),
+        lockedUntil,
+        retryAfterSeconds: remainingSec,
+      },
+    };
+  }
+
+  const ok = verifyPassword(password, String(user.password_hash));
+  if (!ok) {
+    const nextAttempts = Number(user.failed_login_attempts || 0) + 1;
+    if (nextAttempts >= 5) {
+      const lockUntil = new Date(Date.now() + 15 * 60_000).toISOString();
+      const reason = 'Account temporarily locked after 5 failed sign-in attempts. Try again in 15 minutes or contact support@edunexa.dev.';
+      await db.prepare('UPDATE users SET failed_login_attempts = ?, locked_until = ?, lock_reason = ? WHERE id = ?').run(nextAttempts, lockUntil, reason, String(user.id));
+      return { status: 423, body: { error: reason, lockedUntil: lockUntil, retryAfterSeconds: 900, attemptsRemaining: 0 } };
+    }
+    const attemptsRemaining = Math.max(0, 5 - nextAttempts);
+    await db.prepare('UPDATE users SET failed_login_attempts = ? WHERE id = ?').run(nextAttempts, String(user.id));
+    return {
+      status: 401,
+      body: {
+        error: `Incorrect email or password. ${attemptsRemaining} attempt${attemptsRemaining === 1 ? '' : 's'} remaining before temporary lockout.`,
+        attemptsRemaining,
+      },
+    };
+  }
+
+  await db.prepare(`UPDATE users SET failed_login_attempts = 0, locked_until = NULL, lock_reason = NULL, last_login = datetime('now') WHERE id = ?`).run(String(user.id));
+
+  const requires2fa = Number(user.two_factor_enabled) === 1;
+  const session = await createSession(String(user.id), !requires2fa, String(req.ip || ''), String(req.headers['user-agent'] || ''));
+  const safeUser = buildSafeUser(user);
+
+  if (requires2fa) {
+    return {
+      status: 200,
+      body: {
+        requires2fa: true,
+        pendingToken: session.token,
+        message: 'Enter the 6-digit verification code from your authenticator app to continue.',
+      },
+    };
+  }
+
+  await recordAudit(
+    safeUser as never,
+    portalScope === 'global_admin' ? 'auth.global_admin_login' : 'auth.login',
+    'user',
+    safeUser.id,
+    '',
+    'Signed in',
+    'Password verified',
+    safeUser.school_id
+  );
+  return {
+    status: 200,
+    body: {
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: safeUser,
+    },
+  };
+}
+
+publicAndAuthRouter.post('/auth/login', rateLimit('login', 20, 60_000), asyncHandler(async (req, res) => {
+  const parsed = z.object({ email: z.string().trim().email(), password: z.string().min(1) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please enter a valid email address and password.' });
+    return;
+  }
+  const result = await handleCredentialVerification(req, parsed.data.email, parsed.data.password, 'standard');
+  res.status(result.status).json(result.body);
+}));
+
+publicAndAuthRouter.post('/auth/global-admin/login', rateLimit('global_login', 10, 60_000), asyncHandler(async (req, res) => {
+  const parsed = z.object({ email: z.string().trim().email(), password: z.string().min(1) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please enter a valid administrator email and password.' });
+    return;
+  }
+  const result = await handleCredentialVerification(req, parsed.data.email, parsed.data.password, 'global_admin');
+  res.status(result.status).json(result.body);
+}));
+
+// First-run Global Admin claim status & bootstrap (only usable when zero active global_admin accounts exist)
+publicAndAuthRouter.get('/auth/global-admin/bootstrap-status', asyncHandler(async (_req, res) => {
+  const row = (await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'global_admin'`).get()) as { c: number } | undefined;
+  res.json({ needsBootstrap: (row?.c ?? 0) === 0 });
+}));
+
+publicAndAuthRouter.post('/auth/global-admin/bootstrap', rateLimit('global_bootstrap', 5, 60_000), asyncHandler(async (req, res) => {
+  const existing = (await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'global_admin'`).get()) as { c: number } | undefined;
+  if ((existing?.c ?? 0) > 0) {
+    res.status(403).json({ error: 'Platform administrator is already configured. Please sign in normally.' });
+    return;
+  }
+  const schema = z.object({
+    fullName: z.string().trim().min(2).max(120),
+    email: z.string().trim().email(),
+    password: z.string().min(10).max(128),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please complete all fields with a strong password.' });
+    return;
+  }
+  const pwCheck = validatePasswordPolicy(parsed.data.password);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
+    return;
+  }
+  const dup = await db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(parsed.data.email);
+  if (dup) {
+    res.status(409).json({ error: 'An account with this email already exists.' });
+    return;
+  }
+  const id = newId('usr');
+  const mfaSecret = generateBase32Secret();
+  await db.prepare(`
+    INSERT INTO users (id, school_id, full_name, email, password_hash, phone, role, admin_role_id, identifier_code, department_name, designation, account_status, two_factor_enabled, two_factor_secret, mfa_type)
+    VALUES (?, NULL, ?, ?, ?, '', 'global_admin', 'ar_super', 'ENX-GA-001', 'Platform Operations', 'Super Administrator', 'active', 1, ?, 'totp')
+  `).run(id, parsed.data.fullName, parsed.data.email.toLowerCase(), hashPassword(parsed.data.password), mfaSecret);
+
+  const otpauthUri = buildOtpAuthUri(parsed.data.email.toLowerCase(), mfaSecret);
+  await recordAudit(null, 'auth.global_admin_bootstrapped', 'user', id, '', parsed.data.email.toLowerCase(), 'First-run administrator setup', null);
+  res.status(201).json({
+    ok: true,
+    mfaSecret,
+    otpauthUri,
+    message: 'Platform administrator account created. Save the authenticator secret in your TOTP app before signing in.',
   });
 }));
 
-publicAndAuthRouter.post('/auth/verify-2fa', rateLimit('login_2fa', 15, 60_000), asyncHandler(async (req, res) => {
+publicAndAuthRouter.post('/auth/verify-2fa', rateLimit('login_2fa', 10, 60_000), asyncHandler(async (req, res) => {
   const schema = z.object({
     pendingToken: z.string().min(10),
-    code: z.string().trim().length(6),
+    code: z.string().trim().regex(/^\d{6}$/),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -318,30 +440,77 @@ publicAndAuthRouter.post('/auth/verify-2fa', rateLimit('login_2fa', 15, 60_000),
   }
   const row = (await db.prepare('SELECT two_factor_secret FROM users WHERE id = ?').get(found.user.id)) as { two_factor_secret: string } | undefined;
   const expected = row?.two_factor_secret || '';
-  if (!expected || parsed.data.code !== expected) {
-    res.status(401).json({ error: 'Invalid two-factor authentication code.' });
+  if (!verifyMfaCode(expected, parsed.data.code)) {
+    await recordAudit(found.user, 'auth.mfa_failed', 'user', found.user.id, '', 'Invalid code', 'MFA verification failed', found.user.school_id);
+    res.status(401).json({ error: 'Invalid two-factor authentication code. Check your authenticator app and try again.' });
     return;
   }
   await db.prepare('UPDATE sessions SET two_factor_verified = 1 WHERE id = ?').run(found.sessionId);
-  await recordAudit(found.user, 'auth.global_admin_2fa_verified', 'user', found.user.id, '', 'Verified', '2FA code matched', null);
+  await recordAudit(found.user, 'auth.mfa_verified', 'user', found.user.id, '', 'Verified', 'MFA code verified', found.user.school_id);
   res.json({
     token: parsed.data.pendingToken,
     user: found.user,
   });
 }));
 
+// MFA enrollment & rotation endpoints (authenticated user manages only their own account)
+publicAndAuthRouter.get('/auth/mfa/status', requireAuth, asyncHandler(async (req, res) => {
+  const row = (await db.prepare('SELECT two_factor_enabled, two_factor_secret, mfa_type FROM users WHERE id = ?').get(req.user!.id)) as
+    | { two_factor_enabled: number; two_factor_secret: string; mfa_type: string }
+    | undefined;
+  const isLegacyStatic = Boolean(row?.two_factor_secret && /^\d{6}$/.test(row.two_factor_secret));
+  res.json({
+    enabled: Number(row?.two_factor_enabled || 0) === 1,
+    mfaType: isLegacyStatic ? 'legacy_code' : 'totp',
+    needsUpgrade: isLegacyStatic,
+  });
+}));
+
+publicAndAuthRouter.post('/auth/mfa/setup', requireAuth, rateLimit('mfa_setup', 10, 60_000), asyncHandler(async (req, res) => {
+  const secret = generateBase32Secret();
+  const otpauthUri = buildOtpAuthUri(req.user!.email, secret);
+  res.json({ secret, otpauthUri, message: 'Add this secret to your authenticator app and submit a 6-digit code to activate.' });
+}));
+
+publicAndAuthRouter.post('/auth/mfa/confirm', requireAuth, rateLimit('mfa_confirm', 10, 60_000), asyncHandler(async (req, res) => {
+  const schema = z.object({
+    secret: z.string().trim().min(16).max(64),
+    code: z.string().trim().regex(/^\d{6}$/),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide the setup secret and a 6-digit verification code from your authenticator app.' });
+    return;
+  }
+  if (!verifyMfaCode(parsed.data.secret, parsed.data.code)) {
+    res.status(400).json({ error: 'That 6-digit code does not match the new authenticator secret. Please try again.' });
+    return;
+  }
+  await db.prepare(`UPDATE users SET two_factor_enabled = 1, two_factor_secret = ?, mfa_type = 'totp' WHERE id = ?`).run(
+    parsed.data.secret.toUpperCase(),
+    req.user!.id
+  );
+  await recordAudit(req.user!, 'auth.mfa_updated', 'user', req.user!.id, '', 'TOTP active', 'Authenticator MFA enrolled/rotated', req.user!.school_id);
+  res.json({ ok: true, message: 'Authenticator-based two-factor verification is now active.' });
+}));
+
 publicAndAuthRouter.post('/auth/register', rateLimit('register', 10, 60_000), asyncHandler(async (req, res) => {
   const schema = z.object({
     fullName: z.string().trim().min(2).max(120),
     email: z.string().trim().email(),
-    password: z.string().min(8).max(100),
+    password: z.string().min(10).max(128),
     phone: z.string().trim().max(40).optional().default(''),
     role: z.enum(['student', 'teacher', 'parent']),
     schoolId: z.string().trim().optional().default('sch_apex'),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Please complete all fields (password must be at least 8 characters).' });
+    res.status(400).json({ error: 'Please complete all fields. Password must be at least 10 characters with uppercase, lowercase, number, and symbol.' });
+    return;
+  }
+  const pwCheck = validatePasswordPolicy(parsed.data.password);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
     return;
   }
   const dup = await db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(parsed.data.email);
@@ -370,6 +539,16 @@ publicAndAuthRouter.post('/auth/register', rateLimit('register', 10, 60_000), as
 
   const session = await createSession(id, true, String(req.ip || ''), String(req.headers['user-agent'] || ''));
   const userObj = (await db.prepare(`SELECT id, school_id, full_name, email, phone, role, identifier_code, account_status FROM users WHERE id = ?`).get(id)) as Record<string, unknown>;
+  await recordAudit(
+    { ...userObj, school_id: school.id, full_name: String(userObj.full_name) } as never,
+    'auth.registered',
+    'user',
+    id,
+    '',
+    parsed.data.role,
+    'Self-service registration',
+    school.id
+  );
   res.status(201).json({
     token: session.token,
     user: { ...userObj, school_name: school.school_name, timezone: 'Africa/Lagos' },
@@ -435,11 +614,16 @@ publicAndAuthRouter.put('/auth/profile', requireAuth, asyncHandler(async (req, r
 publicAndAuthRouter.put('/auth/change-password', requireAuth, asyncHandler(async (req, res) => {
   const schema = z.object({
     currentPassword: z.string().min(1),
-    newPassword: z.string().min(8).max(100),
+    newPassword: z.string().min(10).max(128),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'New password must be at least 8 characters.' });
+    res.status(400).json({ error: 'New password must be at least 10 characters and include uppercase, lowercase, number, and symbol.' });
+    return;
+  }
+  const pwCheck = validatePasswordPolicy(parsed.data.newPassword);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
     return;
   }
   const row = (await db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.user!.id)) as { password_hash: string };
@@ -448,7 +632,10 @@ publicAndAuthRouter.put('/auth/change-password', requireAuth, asyncHandler(async
     return;
   }
   await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(parsed.data.newPassword), req.user!.id);
-  res.json({ ok: true, message: 'Password updated successfully.' });
+  // Revoke all other active sessions on password change
+  await db.prepare(`UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND id != ? AND revoked_at IS NULL`).run(req.user!.id, req.sessionId || '');
+  await recordAudit(req.user!, 'auth.password_changed', 'user', req.user!.id, '', 'Password updated', 'Other sessions revoked', req.user!.school_id);
+  res.json({ ok: true, message: 'Password updated successfully. Other active sessions have been signed out.' });
 }));
 
 publicAndAuthRouter.get('/public/schools-list', asyncHandler(async (_req, res) => {

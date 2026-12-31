@@ -207,7 +207,109 @@ export async function recordAudit(
     );
 }
 
-// Simple in-memory sliding-window rate limiter per IP + bucket
+// Password strength policy enforced across registration, onboarding, and password changes
+export function validatePasswordPolicy(password: string): { valid: boolean; message: string; checks: Record<string, boolean> } {
+  const checks = {
+    minLength: password.length >= 10,
+    uppercase: /[A-Z]/.test(password),
+    lowercase: /[a-z]/.test(password),
+    number: /\d/.test(password),
+    symbol: /[^A-Za-z0-9]/.test(password),
+  };
+  const valid = Object.values(checks).every(Boolean);
+  return {
+    valid,
+    checks,
+    message: valid
+      ? 'Strong password.'
+      : 'Password must be at least 10 characters and include an uppercase letter, lowercase letter, number, and symbol.',
+  };
+}
+
+// RFC 6238 Base32 TOTP helpers (zero external dependencies)
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+export function generateBase32Secret(byteLength = 20): string {
+  const bytes = crypto.randomBytes(byteLength);
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const b of bytes) {
+    value = (value << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+function decodeBase32(secret: string): Buffer {
+  const clean = secret.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+export function generateTotpCode(base32Secret: string, counterOffset = 0): string {
+  const key = decodeBase32(base32Secret);
+  if (key.length === 0) return '';
+  const counter = Math.floor(Date.now() / 30_000) + counterOffset;
+  const buf = Buffer.alloc(8);
+  buf.writeUInt32BE(Math.floor(counter / 0x100000000), 0);
+  buf.writeUInt32BE(counter >>> 0, 4);
+  const hmac = crypto.createHmac('sha1', key).update(buf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code =
+    (((hmac[offset] & 0x7f) << 24) |
+      ((hmac[offset + 1] & 0xff) << 16) |
+      ((hmac[offset + 2] & 0xff) << 8) |
+      (hmac[offset + 3] & 0xff)) %
+    1_000_000;
+  return String(code).padStart(6, '0');
+}
+
+export function verifyMfaCode(storedSecret: string, submittedCode: string): boolean {
+  const secret = (storedSecret || '').trim();
+  const code = (submittedCode || '').trim();
+  if (!secret || !/^\d{6}$/.test(code)) return false;
+
+  // Support legacy 6-digit static secret for pre-existing rows until rotated to TOTP
+  if (/^\d{6}$/.test(secret)) {
+    return crypto.timingSafeEqual(Buffer.from(secret), Buffer.from(code));
+  }
+
+  // Standard RFC 6238 TOTP with ±1 time-step (30s) drift tolerance
+  for (const drift of [-1, 0, 1]) {
+    const candidate = generateTotpCode(secret, drift);
+    if (candidate.length === 6 && crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(code))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function buildOtpAuthUri(email: string, base32Secret: string, issuer = 'EduNexa'): string {
+  const label = encodeURIComponent(`${issuer}:${email}`);
+  return `otpauth://totp/${label}?secret=${encodeURIComponent(base32Secret)}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+}
+
+// In-memory sliding-window rate limiter per IP + bucket with standard headers
 const rateBuckets = new Map<string, number[]>();
 export function rateLimit(bucket: string, maxRequests: number, windowMs: number) {
   return (req: Request, res: Response, next: NextFunction): void => {
@@ -215,12 +317,22 @@ export function rateLimit(bucket: string, maxRequests: number, windowMs: number)
     const key = `${bucket}:${ip}`;
     const now = Date.now();
     const list = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+    const remaining = Math.max(0, maxRequests - list.length);
+    res.setHeader('X-RateLimit-Limit', String(maxRequests));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
     if (list.length >= maxRequests) {
-      res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+      const oldest = list[0] ?? now;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        error: `Too many requests. Please wait ${retryAfterSeconds} second${retryAfterSeconds === 1 ? '' : 's'} and try again.`,
+        retryAfterSeconds,
+      });
       return;
     }
     list.push(now);
     rateBuckets.set(key, list);
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxRequests - list.length)));
     next();
   };
 }

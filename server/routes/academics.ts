@@ -840,6 +840,246 @@ academicsRouter.post('/timetable', requireAuth, requireRole('school_admin'), asy
   res.status(201).json({ ok: true, id });
 }));
 
+// ===== CALENDAR SYNC (Google Calendar & Apple Calendar .ics / webcal:// feeds) =====
+function escapeIcsText(val: string): string {
+  return String(val || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .replace(/\r?\n/g, '\\n');
+}
+
+function formatIcsUtc(date: Date): string {
+  return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+}
+
+function nextWeekdayDate(dayName: string, hhmm: string): { start: Date; byDay: string } {
+  const dayMap: Record<string, { idx: number; code: string }> = {
+    Sunday: { idx: 0, code: 'SU' },
+    Monday: { idx: 1, code: 'MO' },
+    Tuesday: { idx: 2, code: 'TU' },
+    Wednesday: { idx: 3, code: 'WE' },
+    Thursday: { idx: 4, code: 'TH' },
+    Friday: { idx: 5, code: 'FR' },
+    Saturday: { idx: 6, code: 'SA' },
+  };
+  const info = dayMap[dayName] || { idx: 1, code: 'MO' };
+  const [hStr, mStr] = (hhmm || '09:00').split(':');
+  const now = new Date();
+  const diff = (info.idx - now.getUTCDay() + 7) % 7;
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diff, Math.max(0, Number(hStr || 9) - 1), Number(mStr || 0), 0));
+  // Africa/Lagos is UTC+1 year-round, so subtract 1 hour for accurate UTC storage
+  return { start, byDay: info.code };
+}
+
+function buildCalendarHash(raw: string): string {
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+academicsRouter.get('/calendar/token', requireAuth, asyncHandler(async (req, res) => {
+  const active = (await db.prepare(`
+    SELECT id, label, created_at, last_used_at FROM calendar_feed_tokens
+    WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1
+  `).get(req.user!.id)) as Record<string, unknown> | undefined;
+  res.json({ active: Boolean(active), feed: active || null });
+}));
+
+academicsRouter.post('/calendar/token/rotate', requireAuth, asyncHandler(async (req, res) => {
+  const label = String(req.body?.label || 'EduNexa Schedule').trim().slice(0, 80);
+  await db.prepare(`UPDATE calendar_feed_tokens SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`).run(req.user!.id);
+  const rawToken = crypto.randomBytes(24).toString('base64url');
+  const tokenHash = buildCalendarHash(rawToken);
+  const id = newId('cft');
+  await db.prepare(`
+    INSERT INTO calendar_feed_tokens (id, user_id, school_id, token_hash, label)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(id, req.user!.id, req.user!.school_id, tokenHash, label);
+  res.status(201).json({
+    ok: true,
+    id,
+    token: rawToken,
+    feedPath: `/api/calendar/feed/${rawToken}.ics`,
+    message: 'New private calendar feed link generated. Previous links have been revoked.',
+  });
+}));
+
+academicsRouter.delete('/calendar/token', requireAuth, asyncHandler(async (req, res) => {
+  await db.prepare(`UPDATE calendar_feed_tokens SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`).run(req.user!.id);
+  res.json({ ok: true, message: 'Calendar feed access revoked. Existing subscriptions will stop updating.' });
+}));
+
+academicsRouter.get('/calendar/feed/:token.ics', asyncHandler(async (req, res) => {
+  const rawToken = String(req.params.token || '').replace(/\.ics$/i, '').trim();
+  if (!rawToken || rawToken.length < 16) {
+    res.status(404).type('text/plain').send('Calendar feed not found.');
+    return;
+  }
+  const tokenHash = buildCalendarHash(rawToken);
+  const tokenRow = (await db.prepare(`
+    SELECT c.id as token_id, c.user_id, c.school_id, u.role, u.class_id, u.full_name, u.account_status,
+           COALESCE(sc.school_name, 'EduNexa') as school_name
+    FROM calendar_feed_tokens c
+    JOIN users u ON u.id = c.user_id
+    LEFT JOIN schools sc ON sc.id = c.school_id
+    WHERE c.token_hash = ? AND c.revoked_at IS NULL
+  `).get(tokenHash)) as
+    | {
+        token_id: string;
+        user_id: string;
+        school_id: string | null;
+        role: string;
+        class_id: string | null;
+        full_name: string;
+        account_status: string;
+        school_name: string;
+      }
+    | undefined;
+
+  if (!tokenRow || tokenRow.account_status !== 'active') {
+    res.status(404).type('text/plain').send('Calendar feed revoked or unavailable.');
+    return;
+  }
+
+  await db.prepare(`UPDATE calendar_feed_tokens SET last_used_at = datetime('now') WHERE id = ?`).run(tokenRow.token_id);
+
+  const lines: string[] = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//EduNexa//School Schedule//EN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    `X-WR-CALNAME:${escapeIcsText(`${tokenRow.school_name} — ${tokenRow.full_name}`)}`,
+    'X-WR-TIMEZONE:Africa/Lagos',
+    'REFRESH-INTERVAL;VALUE=DURATION:PT1H',
+  ];
+
+  const dtStamp = formatIcsUtc(new Date());
+  const pushEvent = (uid: string, start: Date, end: Date, summary: string, description: string, location: string, rrule?: string) => {
+    lines.push('BEGIN:VEVENT');
+    lines.push(`UID:${uid}@edunexa.dev`);
+    lines.push(`DTSTAMP:${dtStamp}`);
+    lines.push(`DTSTART:${formatIcsUtc(start)}`);
+    lines.push(`DTEND:${formatIcsUtc(end)}`);
+    if (rrule) lines.push(`RRULE:${rrule}`);
+    lines.push(`SUMMARY:${escapeIcsText(summary)}`);
+    lines.push(`DESCRIPTION:${escapeIcsText(description)}`);
+    if (location) lines.push(`LOCATION:${escapeIcsText(location)}`);
+    lines.push('END:VEVENT');
+  };
+
+  if (tokenRow.school_id) {
+    // 1. Weekly Timetable Entries scoped strictly to user role & school
+    let classIds: string[] = [];
+    if (tokenRow.role === 'student' && tokenRow.class_id) {
+      classIds = [tokenRow.class_id];
+    } else if (tokenRow.role === 'parent') {
+      const linked = (await db.prepare(`
+        SELECT u.class_id FROM parent_student_links l
+        JOIN users u ON u.id = l.student_id
+        WHERE l.parent_id = ? AND l.school_id = ? AND u.class_id IS NOT NULL
+      `).all(tokenRow.user_id, tokenRow.school_id)) as Array<{ class_id: string }>;
+      classIds = Array.from(new Set(linked.map((l) => l.class_id)));
+    }
+
+    let ttRows: Array<Record<string, unknown>> = [];
+    if (tokenRow.role === 'teacher') {
+      ttRows = (await db.prepare(`
+        SELECT t.*, c.title as course_title, c.code as course_code, cl.name as class_name
+        FROM timetable_entries t
+        JOIN courses c ON c.id = t.course_id
+        JOIN classes cl ON cl.id = t.class_id
+        WHERE t.school_id = ? AND t.teacher_id = ?
+      `).all(tokenRow.school_id, tokenRow.user_id)) as Array<Record<string, unknown>>;
+    } else if (classIds.length > 0) {
+      const ph = classIds.map(() => '?').join(',');
+      ttRows = (await db.prepare(`
+        SELECT t.*, c.title as course_title, c.code as course_code, cl.name as class_name, u.full_name as teacher_name
+        FROM timetable_entries t
+        JOIN courses c ON c.id = t.course_id
+        JOIN classes cl ON cl.id = t.class_id
+        JOIN users u ON u.id = t.teacher_id
+        WHERE t.school_id = ? AND t.class_id IN (${ph})
+      `).all(tokenRow.school_id, ...classIds)) as Array<Record<string, unknown>>;
+    } else if (tokenRow.role === 'school_admin') {
+      ttRows = (await db.prepare(`
+        SELECT t.*, c.title as course_title, c.code as course_code, cl.name as class_name, u.full_name as teacher_name
+        FROM timetable_entries t
+        JOIN courses c ON c.id = t.course_id
+        JOIN classes cl ON cl.id = t.class_id
+        JOIN users u ON u.id = t.teacher_id
+        WHERE t.school_id = ?
+      `).all(tokenRow.school_id)) as Array<Record<string, unknown>>;
+    }
+
+    for (const row of ttRows) {
+      const { start, byDay } = nextWeekdayDate(String(row.day_of_week), String(row.start_time));
+      const [sh, sm] = String(row.start_time || '09:00').split(':').map(Number);
+      const [eh, em] = String(row.end_time || '10:00').split(':').map(Number);
+      const durMin = Math.max(30, (eh * 60 + em) - (sh * 60 + sm));
+      const end = new Date(start.getTime() + durMin * 60_000);
+      pushEvent(
+        `tt-${String(row.id)}`,
+        start,
+        end,
+        `${String(row.course_code || '')}: ${String(row.course_title || 'Class')}`,
+        `Class: ${String(row.class_name || '')}${row.teacher_name ? ` | Instructor: ${String(row.teacher_name)}` : ''}`,
+        String(row.location || tokenRow.school_name),
+        `FREQ=WEEKLY;BYDAY=${byDay};COUNT=14`
+      );
+    }
+
+    // 2. Upcoming live classes for school
+    const liveRows = (await db.prepare(`
+      SELECT id, title, description, scheduled_start, scheduled_end FROM live_classes
+      WHERE school_id = ? AND status IN ('scheduled', 'live')
+      ORDER BY scheduled_start ASC LIMIT 20
+    `).all(tokenRow.school_id)) as Array<Record<string, unknown>>;
+
+    for (const lc of liveRows) {
+      const start = new Date(String(lc.scheduled_start));
+      const end = new Date(String(lc.scheduled_end));
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) continue;
+      pushEvent(
+        `lc-${String(lc.id)}`,
+        start,
+        end,
+        `Live Class: ${String(lc.title)}`,
+        String(lc.description || 'Join inside EduNexa'),
+        `${tokenRow.school_name} Online Classroom`
+      );
+    }
+
+    // 3. Published assignment deadlines
+    const asgRows = (await db.prepare(`
+      SELECT a.id, a.title, a.deadline, c.title as course_title
+      FROM assignments a
+      JOIN courses c ON c.id = a.course_id
+      WHERE a.school_id = ? AND a.status = 'published'
+      ORDER BY a.deadline ASC LIMIT 20
+    `).all(tokenRow.school_id)) as Array<Record<string, unknown>>;
+
+    for (const a of asgRows) {
+      const due = new Date(String(a.deadline));
+      if (Number.isNaN(due.getTime())) continue;
+      const start = new Date(due.getTime() - 30 * 60_000);
+      pushEvent(
+        `asg-${String(a.id)}`,
+        start,
+        due,
+        `Due: ${String(a.title)}`,
+        `Course: ${String(a.course_title || '')}. Submit inside EduNexa.`,
+        'EduNexa Assignments'
+      );
+    }
+  }
+
+  lines.push('END:VCALENDAR');
+  res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+  res.setHeader('Content-Disposition', 'inline; filename="edunexa-schedule.ics"');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(lines.join('\r\n') + '\r\n');
+}));
+
 // ===== ATTENDANCE =====
 academicsRouter.get('/attendance', requireAuth, asyncHandler(async (req, res) => {
   const u = req.user!;

@@ -39,6 +39,8 @@ import { EmptyState, Modal, StatCard, StatusText } from '../ui';
 import { LiveClassroom } from '../LiveClassroom';
 import { AssessmentRunner } from '../AssessmentRunner';
 import { ChatRoomsPanel } from '../ChatRoomsPanel';
+import { CalendarSyncCard } from '../CalendarSyncCard';
+import { FeeCheckoutModal, PaymentReceiptModal, type CheckoutInvoice, type ReceiptData } from '../FeeCheckoutModals';
 
 interface AssignmentItem {
   id: string;
@@ -221,6 +223,8 @@ export function StudentDashboard({
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [invoices, setInvoices] = useState<InvoiceRow[]>([]);
   const [payments, setPayments] = useState<PaymentRow[]>([]);
+  const [checkoutInvoice, setCheckoutInvoice] = useState<CheckoutInvoice | null>(null);
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptData | null>(null);
   const [profileForm, setProfileForm] = useState({ fullName: user.full_name, phone: user.phone || '' });
   const [pwForm, setPwForm] = useState({ currentPassword: '', newPassword: '' });
 
@@ -336,15 +340,32 @@ export function StudentDashboard({
     }
   }
 
-  async function initiateFeePayment(invoiceId: string) {
+  async function reconcilePayment(paymentId: string) {
     try {
-      const res = await api<{ transactionReference: string; message: string }>(`/fees/invoices/${invoiceId}/initiate`, {
-        method: 'POST',
-      });
-      onToast('info', `${res.transactionReference}: ${res.message}`);
+      const res = await api<{ message: string; status: string }>(`/fees/payments/${paymentId}/reconcile`, { method: 'POST' });
+      onToast(res.status === 'successful' ? 'success' : 'info', res.message);
       loadAll();
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Unable to initiate payment.');
+      onToast('error', err instanceof Error ? err.message : 'Unable to check payment status.');
+    }
+  }
+
+  async function cancelPendingPayment(paymentId: string) {
+    try {
+      const res = await api<{ message: string }>(`/fees/payments/${paymentId}/cancel`, { method: 'POST' });
+      onToast('info', res.message);
+      loadAll();
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to cancel pending payment.');
+    }
+  }
+
+  async function openReceipt(paymentId: string) {
+    try {
+      const res = await api<{ receipt: ReceiptData }>(`/fees/payments/${paymentId}/receipt`);
+      setActiveReceipt(res.receipt);
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to load receipt.');
     }
   }
 
@@ -361,9 +382,9 @@ export function StudentDashboard({
   async function changePassword(e: React.FormEvent) {
     e.preventDefault();
     try {
-      await api('/auth/change-password', { method: 'POST', body: JSON.stringify(pwForm) });
+      const res = await api<{ message?: string }>('/auth/change-password', { method: 'PUT', body: JSON.stringify(pwForm) });
       setPwForm({ currentPassword: '', newPassword: '' });
-      onToast('success', 'Password changed successfully.');
+      onToast('success', res.message || 'Password changed successfully.');
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Password change failed.');
     }
@@ -595,6 +616,13 @@ export function StudentDashboard({
                     <img
                       src={c.thumbnail_url || '/src/assets/images/course_mathematics_stem_1797934101365.jpg'}
                       alt={c.title}
+                      onError={(e) => {
+                        const img = e.currentTarget;
+                        if (!img.dataset.fallback) {
+                          img.dataset.fallback = '1';
+                          img.src = '/src/assets/images/course_mathematics_stem_1797934101365.jpg';
+                        }
+                      }}
                       className="h-40 w-full object-cover"
                     />
                     <div className="p-5 flex-1 flex flex-col">
@@ -1086,6 +1114,7 @@ export function StudentDashboard({
               </tbody>
             </table>
           </div>
+          <CalendarSyncCard onToast={onToast} nextClassTitle={timetable[0]?.course_title} />
         </div>
       )}
 
@@ -1209,7 +1238,7 @@ export function StudentDashboard({
                       {inv.status !== 'paid' && (
                         <button
                           type="button"
-                          onClick={() => initiateFeePayment(inv.id)}
+                          onClick={() => setCheckoutInvoice(inv)}
                           className="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
                         >
                           Pay Now
@@ -1223,7 +1252,7 @@ export function StudentDashboard({
           </div>
           {payments.length > 0 && (
             <div className="rounded-2xl border border-slate-200 bg-white overflow-x-auto">
-              <div className="px-4 py-3 border-b border-slate-100 text-xs font-bold text-slate-900">Payment History</div>
+              <div className="px-4 py-3 border-b border-slate-100 text-xs font-bold text-slate-900">Payment History &amp; Reconciliation</div>
               <table className="w-full text-left text-xs">
                 <tbody className="divide-y divide-slate-100">
                   {payments.map((p) => (
@@ -1232,12 +1261,36 @@ export function StudentDashboard({
                       <td className="px-4 py-3 tabular-nums">{formatCurrency(p.amount, p.currency)}</td>
                       <td className="px-4 py-3 capitalize text-slate-500">{p.payment_method.replace(/_/g, ' ')}</td>
                       <td className="px-4 py-3"><StatusText status={p.payment_status} /></td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
+                        {p.payment_status === 'pending' && (
+                          <>
+                            <button type="button" onClick={() => reconcilePayment(p.id)} className="text-[11px] font-semibold text-blue-600 hover:underline">
+                              Check Status
+                            </button>
+                            <button type="button" onClick={() => cancelPendingPayment(p.id)} className="text-[11px] font-semibold text-rose-600 hover:underline">
+                              Cancel
+                            </button>
+                          </>
+                        )}
+                        {p.payment_status === 'successful' && (
+                          <button type="button" onClick={() => openReceipt(p.id)} className="text-[11px] font-semibold text-emerald-700 hover:underline">
+                            View Receipt
+                          </button>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
           )}
+          <FeeCheckoutModal
+            invoice={checkoutInvoice}
+            onClose={() => setCheckoutInvoice(null)}
+            onSuccess={loadAll}
+            onToast={onToast}
+          />
+          <PaymentReceiptModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
         </div>
       )}
 
@@ -1268,8 +1321,8 @@ export function StudentDashboard({
               <input type="password" required value={pwForm.currentPassword} onChange={(e) => setPwForm({ ...pwForm, currentPassword: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">New Password (min 8 chars)</label>
-              <input type="password" required minLength={8} value={pwForm.newPassword} onChange={(e) => setPwForm({ ...pwForm, newPassword: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />
+              <label className="block text-xs font-semibold text-slate-700 mb-1">New Password (10+ chars, upper, lower, number, symbol)</label>
+              <input type="password" required minLength={10} value={pwForm.newPassword} onChange={(e) => setPwForm({ ...pwForm, newPassword: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />
             </div>
             <button type="submit" className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800">Update Password</button>
           </form>

@@ -29,6 +29,7 @@ import { DashboardShell, type NavItem } from './DashboardShell';
 import { EmptyState, Modal, StatCard, StatusText } from '../ui';
 import { LiveClassroom } from '../LiveClassroom';
 import { ChatRoomsPanel } from '../ChatRoomsPanel';
+import { CalendarSyncCard } from '../CalendarSyncCard';
 
 const TEACHER_NAV: NavItem[] = [
   { id: 'overview', label: 'Dashboard', icon: <LayoutDashboard className="h-4 w-4" /> },
@@ -817,29 +818,32 @@ export function TeacherDashboard({
       )}
 
       {section === 'timetable' && (
-        <div className="rounded-2xl border border-slate-200 bg-white overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
-              <tr>
-                <th className="px-4 py-3 font-semibold">Day</th>
-                <th className="px-4 py-3 font-semibold">Time</th>
-                <th className="px-4 py-3 font-semibold">Course</th>
-                <th className="px-4 py-3 font-semibold">Class</th>
-                <th className="px-4 py-3 font-semibold">Location</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {timetable.map((t) => (
-                <tr key={String(t.id)}>
-                  <td className="px-4 py-3 font-semibold">{String(t.day_of_week)}</td>
-                  <td className="px-4 py-3 tabular-nums">{String(t.start_time)} – {String(t.end_time)}</td>
-                  <td className="px-4 py-3">{String(t.course_title)}</td>
-                  <td className="px-4 py-3">{String(t.class_name)}</td>
-                  <td className="px-4 py-3 text-slate-600">{String(t.location)}</td>
+        <div className="space-y-5">
+          <div className="rounded-2xl border border-slate-200 bg-white overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
+                <tr>
+                  <th className="px-4 py-3 font-semibold">Day</th>
+                  <th className="px-4 py-3 font-semibold">Time</th>
+                  <th className="px-4 py-3 font-semibold">Course</th>
+                  <th className="px-4 py-3 font-semibold">Class</th>
+                  <th className="px-4 py-3 font-semibold">Location</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {timetable.map((t) => (
+                  <tr key={String(t.id)}>
+                    <td className="px-4 py-3 font-semibold">{String(t.day_of_week)}</td>
+                    <td className="px-4 py-3 tabular-nums">{String(t.start_time)} – {String(t.end_time)}</td>
+                    <td className="px-4 py-3">{String(t.course_title)}</td>
+                    <td className="px-4 py-3">{String(t.class_name)}</td>
+                    <td className="px-4 py-3 text-slate-600">{String(t.location)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <CalendarSyncCard onToast={onToast} />
         </div>
       )}
 

@@ -705,6 +705,9 @@ export function SchoolAdminDashboard({
           <label className="block font-semibold">Timezone<input value={settingsForm.timezone} onChange={(e) => setSettingsForm({ ...settingsForm, timezone: e.target.value })} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2" /></label>
           <label className="block font-semibold">Report Card Primary Color<input type="color" value={settingsForm.reportPrimaryColor} onChange={(e) => setSettingsForm({ ...settingsForm, reportPrimaryColor: e.target.value })} className="mt-1 h-9 w-24 rounded border border-slate-300" /></label>
           <label className="flex items-center gap-2 font-medium"><input type="checkbox" checked={settingsForm.allowAiDuringExams} onChange={(e) => setSettingsForm({ ...settingsForm, allowAiDuringExams: e.target.checked })} /> Allow student AI assistant during active examinations</label>
+          <div className="rounded-xl bg-blue-50/70 dark:bg-slate-800/60 border border-blue-200 dark:border-slate-700 p-3 text-[11px] text-slate-700 dark:text-slate-300 leading-relaxed">
+            <strong>Domain Notice:</strong> EduNexa runs on <strong>https://www.edunexa.dev/</strong>. Restricted domains such as <code>.edu</code> or <code>.edu.ng</code> require formal institutional eligibility approval from an accredited registrar — they cannot be switched via Vercel DNS alone. If your school already owns an approved custom domain, contact support@edunexa.dev to attach it.
+          </div>
           <button type="submit" className="rounded-lg bg-blue-600 px-4 py-2 font-semibold text-white">Save Changes</button>
         </form>
       )}
@@ -730,7 +733,7 @@ export function SchoolAdminDashboard({
 
       {/* Modals */}
       <Modal open={Boolean(userModal)} title={`Add ${userModal || 'User'}`} onClose={() => setUserModal(null)}>
-        <form onSubmit={async (e) => { e.preventDefault(); try { await api('/school-admin/users', { method: 'POST', body: JSON.stringify({ ...userForm, role: userModal }) }); setUserModal(null); setUserForm({ fullName: '', email: '', phone: '', departmentName: '', classId: '', designation: '' }); onToast('success', 'User account created.'); loadAll(); } catch (err) { onToast('error', err instanceof Error ? err.message : 'Failed to create user.'); } }} className="space-y-3">
+        <form onSubmit={async (e) => { e.preventDefault(); try { const res = await api<{ identifierCode: string; oneTimePassword?: string }>('/school-admin/users', { method: 'POST', body: JSON.stringify({ ...userForm, role: userModal }) }); setUserModal(null); setUserForm({ fullName: '', email: '', phone: '', departmentName: '', classId: '', designation: '' }); onToast('success', res.oneTimePassword ? `Account created (${res.identifierCode}). Temporary password: ${res.oneTimePassword} — share securely and ask them to change it on first login.` : `Account created (${res.identifierCode}).`); loadAll(); } catch (err) { onToast('error', err instanceof Error ? err.message : 'Failed to create user.'); } }} className="space-y-3">
           <input required placeholder="Full Name" value={userForm.fullName} onChange={(e) => setUserForm({ ...userForm, fullName: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />
           <input required type="email" placeholder="Email Address" value={userForm.email} onChange={(e) => setUserForm({ ...userForm, email: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />
           <input placeholder="Phone" value={userForm.phone} onChange={(e) => setUserForm({ ...userForm, phone: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs" />

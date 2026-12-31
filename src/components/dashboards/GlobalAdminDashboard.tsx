@@ -72,6 +72,9 @@ export function GlobalAdminDashboard({
   const [users, setUsers] = useState<Array<Record<string, unknown>>>([]);
   const [plans, setPlans] = useState<Array<Record<string, unknown>>>([]);
   const [payments, setPayments] = useState<Array<Record<string, unknown>>>([]);
+  const [webhooks, setWebhooks] = useState<Array<Record<string, unknown>>>([]);
+  const [mfaStatus, setMfaStatus] = useState<{ enabled: boolean; mfaType: string; needsUpgrade: boolean }>({ enabled: false, mfaType: 'totp', needsUpgrade: false });
+  const [mfaDraft, setMfaDraft] = useState<{ secret: string; otpauthUri: string; code: string } | null>(null);
   const [liveClasses, setLiveClasses] = useState<Array<Record<string, unknown>>>([]);
   const [assessments, setAssessments] = useState<Array<Record<string, unknown>>>([]);
   const [promotions, setPromotions] = useState<Array<Record<string, unknown>>>([]);
@@ -91,12 +94,14 @@ export function GlobalAdminDashboard({
 
   const loadAll = useCallback(async () => {
     try {
-      const [ov, sc, us, pl, py, lc, asm, prm, fl, sh, al, tk, ar, ai, st] = await Promise.all([
+      const [ov, sc, us, pl, py, wh, mfa, lc, asm, prm, fl, sh, al, tk, ar, ai, st] = await Promise.all([
         api<{ stats: Record<string, number>; revenueSeries: Array<{ month: string; revenue: number; subscriptions: number }> }>('/global-admin/overview'),
         api<{ schools: Array<Record<string, unknown>> }>('/global-admin/schools'),
         api<{ users: Array<Record<string, unknown>> }>('/global-admin/users'),
         api<{ plans: Array<Record<string, unknown>> }>('/global-admin/plans'),
         api<{ payments: Array<Record<string, unknown>> }>('/global-admin/payments'),
+        api<{ events: Array<Record<string, unknown>> }>('/global-admin/webhooks'),
+        api<{ enabled: boolean; mfaType: string; needsUpgrade: boolean }>('/auth/mfa/status'),
         api<{ liveClasses: Array<Record<string, unknown>> }>('/live-classes'),
         api<{ assessments: Array<Record<string, unknown>> }>('/assessments'),
         api<{ promotions: Array<Record<string, unknown>> }>('/global-admin/promotions'),
@@ -114,6 +119,8 @@ export function GlobalAdminDashboard({
       setUsers(us.users || []);
       setPlans(pl.plans || []);
       setPayments(py.payments || []);
+      setWebhooks(wh.events || []);
+      setMfaStatus(mfa);
       setLiveClasses(lc.liveClasses || []);
       setAssessments(asm.assessments || []);
       setPromotions(prm.promotions || []);
@@ -276,24 +283,64 @@ export function GlobalAdminDashboard({
       )}
 
       {section === 'payments' && (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-slate-500"><tr><th className="px-4 py-3">Ref</th><th className="px-4 py-3">School</th><th className="px-4 py-3">Amount</th><th className="px-4 py-3">Status</th><th className="px-4 py-3 text-right">Actions</th></tr></thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {payments.map((p) => (
-                <tr key={String(p.id)}>
-                  <td className="px-4 py-3 font-mono text-[11px]">{String(p.transaction_reference)}</td>
-                  <td className="px-4 py-3 font-semibold">{String(p.school_name)}</td>
-                  <td className="px-4 py-3 tabular-nums">{formatCurrency(Number(p.amount), String(p.currency || 'NGN'))}</td>
-                  <td className="px-4 py-3"><StatusText status={String(p.payment_status)} /></td>
-                  <td className="px-4 py-3 text-right space-x-2">
-                    {p.payment_status === 'pending' && <button type="button" onClick={async () => { await api(`/global-admin/payments/${p.id}/action`, { method: 'POST', body: JSON.stringify({ action: 'verify' }) }); loadAll(); }} className="text-emerald-700 font-semibold">Verify</button>}
-                    {p.payment_status === 'successful' && <button type="button" onClick={async () => { await api(`/global-admin/payments/${p.id}/action`, { method: 'POST', body: JSON.stringify({ action: 'refund' }) }); loadAll(); }} className="text-rose-600 font-semibold">Refund</button>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="space-y-6">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-slate-500"><tr><th className="px-4 py-3">Ref</th><th className="px-4 py-3">School</th><th className="px-4 py-3">Amount</th><th className="px-4 py-3">Status</th><th className="px-4 py-3 text-right">Actions</th></tr></thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {payments.map((p) => (
+                  <tr key={String(p.id)}>
+                    <td className="px-4 py-3 font-mono text-[11px]">{String(p.transaction_reference)}</td>
+                    <td className="px-4 py-3 font-semibold">{String(p.school_name)}</td>
+                    <td className="px-4 py-3 tabular-nums">{formatCurrency(Number(p.amount), String(p.currency || 'NGN'))}</td>
+                    <td className="px-4 py-3"><StatusText status={String(p.payment_status)} /></td>
+                    <td className="px-4 py-3 text-right space-x-2">
+                      {p.payment_status === 'pending' && <button type="button" onClick={async () => { await api(`/global-admin/payments/${p.id}/action`, { method: 'POST', body: JSON.stringify({ action: 'verify' }) }); onToast('success', 'Payment verified and settled.'); loadAll(); }} className="text-emerald-700 font-semibold hover:underline">Verify</button>}
+                      {p.payment_status === 'successful' && <button type="button" onClick={async () => { await api(`/global-admin/payments/${p.id}/action`, { method: 'POST', body: JSON.stringify({ action: 'refund' }) }); onToast('info', 'Payment marked refunded.'); loadAll(); }} className="text-rose-600 font-semibold hover:underline">Refund</button>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
+            <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 text-xs font-bold">Webhook Delivery &amp; Retry Ledger</div>
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-slate-500">
+                <tr><th className="px-4 py-3">Event ID</th><th className="px-4 py-3">Transaction Ref</th><th className="px-4 py-3">Attempts</th><th className="px-4 py-3">Status</th><th className="px-4 py-3 text-right">Action</th></tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {webhooks.length === 0 ? (
+                  <tr><td colSpan={5} className="px-4 py-6 text-center text-slate-500">No payment webhook events received yet.</td></tr>
+                ) : webhooks.map((evt) => (
+                  <tr key={String(evt.id)}>
+                    <td className="px-4 py-3 font-mono text-[11px]">{String(evt.provider_event_id)}</td>
+                    <td className="px-4 py-3 font-mono text-[11px]">{String(evt.transaction_reference)}</td>
+                    <td className="px-4 py-3 tabular-nums">{String(evt.attempt_count || 1)}</td>
+                    <td className="px-4 py-3"><StatusText status={String(evt.status)} /></td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const res = await api<{ message: string }>(`/global-admin/webhooks/${evt.id}/retry`, { method: 'POST' });
+                            onToast('success', res.message);
+                            loadAll();
+                          } catch (err) {
+                            onToast('error', err instanceof Error ? err.message : 'Retry failed.');
+                          }
+                        }}
+                        className="text-blue-600 font-semibold hover:underline"
+                      >
+                        Retry
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -422,16 +469,78 @@ export function GlobalAdminDashboard({
       )}
 
       {section === 'security' && (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 max-w-xl space-y-4 text-xs">
-          <h2 className="text-base font-bold">Security Management</h2>
-          <p className="text-slate-600 dark:text-slate-400">Active authenticated sessions across the platform: <strong className="tabular-nums">{health.activeSessions}</strong></p>
-          <button
-            type="button"
-            onClick={async () => { const res = await api<{ message: string }>('/global-admin/sessions/revoke-all', { method: 'POST' }); onToast('success', res.message); loadAll(); }}
-            className="rounded-lg bg-rose-600 px-4 py-2 font-semibold text-white hover:bg-rose-700"
-          >
-            Revoke All Other Active Sessions
-          </button>
+        <div className="grid md:grid-cols-2 gap-6 max-w-4xl">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 text-xs">
+            <h2 className="text-base font-bold">Session Security</h2>
+            <p className="text-slate-600 dark:text-slate-400">Active authenticated sessions across the platform: <strong className="tabular-nums">{health.activeSessions}</strong></p>
+            <button
+              type="button"
+              onClick={async () => { const res = await api<{ message: string }>('/global-admin/sessions/revoke-all', { method: 'POST' }); onToast('success', res.message); loadAll(); }}
+              className="rounded-lg bg-rose-600 px-4 py-2 font-semibold text-white hover:bg-rose-700"
+            >
+              Revoke All Other Active Sessions
+            </button>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 text-xs">
+            <h2 className="text-base font-bold">Two-Factor Authenticator (TOTP)</h2>
+            <p className="text-slate-600 dark:text-slate-400">
+              Status: <strong>{mfaStatus.enabled ? (mfaStatus.mfaType === 'totp' ? 'TOTP Active' : 'Legacy Code — Upgrade Recommended') : 'Not Enabled'}</strong>
+            </p>
+            {!mfaDraft ? (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const res = await api<{ secret: string; otpauthUri: string }>('/auth/mfa/setup', { method: 'POST' });
+                    setMfaDraft({ secret: res.secret, otpauthUri: res.otpauthUri, code: '' });
+                  } catch (err) {
+                    onToast('error', err instanceof Error ? err.message : 'Unable to start MFA setup.');
+                  }
+                }}
+                className="rounded-lg bg-blue-600 px-4 py-2 font-semibold text-white hover:bg-blue-700"
+              >
+                {mfaStatus.enabled ? 'Rotate Authenticator Secret' : 'Set Up Authenticator MFA'}
+              </button>
+            ) : (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  try {
+                    const res = await api<{ message: string }>('/auth/mfa/confirm', {
+                      method: 'POST',
+                      body: JSON.stringify({ secret: mfaDraft.secret, code: mfaDraft.code }),
+                    });
+                    setMfaDraft(null);
+                    onToast('success', res.message);
+                    loadAll();
+                  } catch (err) {
+                    onToast('error', err instanceof Error ? err.message : 'Invalid verification code.');
+                  }
+                }}
+                className="space-y-3"
+              >
+                <div className="rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-3 space-y-1">
+                  <p className="font-semibold">Base32 Setup Key:</p>
+                  <p className="font-mono text-sm font-bold select-all break-all">{mfaDraft.secret}</p>
+                  <p className="text-[11px] text-slate-500">Enter this key in Google Authenticator, Apple Passwords, or 1Password, then confirm with a 6-digit code.</p>
+                </div>
+                <input
+                  required
+                  maxLength={6}
+                  inputMode="numeric"
+                  placeholder="Enter 6-digit code"
+                  value={mfaDraft.code}
+                  onChange={(e) => setMfaDraft({ ...mfaDraft, code: e.target.value.replace(/\D/g, '') })}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2 font-mono text-center tracking-[0.3em]"
+                />
+                <div className="flex gap-2">
+                  <button type="submit" disabled={mfaDraft.code.length !== 6} className="flex-1 rounded-lg bg-blue-600 py-2 font-semibold text-white disabled:opacity-60">Activate MFA</button>
+                  <button type="button" onClick={() => setMfaDraft(null)} className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-2 font-semibold">Cancel</button>
+                </div>
+              </form>
+            )}
+          </div>
         </div>
       )}
 

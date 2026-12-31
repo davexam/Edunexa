@@ -996,6 +996,31 @@ async function initSchema() {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS calendar_feed_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      school_id TEXT,
+      token_hash TEXT NOT NULL UNIQUE,
+      label TEXT NOT NULL DEFAULT 'Personal Calendar Feed',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_used_at TEXT,
+      revoked_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS webhook_events (
+      id TEXT PRIMARY KEY,
+      provider_event_id TEXT NOT NULL UNIQUE,
+      transaction_reference TEXT NOT NULL DEFAULT '',
+      event_type TEXT NOT NULL DEFAULT 'payment.update',
+      status TEXT NOT NULL DEFAULT 'received',
+      attempt_count INTEGER NOT NULL DEFAULT 1,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      last_error TEXT DEFAULT '',
+      processed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     -- Indexes for tenancy & performance
     CREATE INDEX IF NOT EXISTS idx_users_school ON users(school_id);
     CREATE INDEX IF NOT EXISTS idx_courses_school ON courses(school_id);
@@ -1006,13 +1031,19 @@ async function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_payments_school ON payments(school_id);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_calendar_tokens_user ON calendar_feed_tokens(user_id);
+    CREATE INDEX IF NOT EXISTS idx_webhook_events_ref ON webhook_events(transaction_reference);
   `);
   const migrations = [
     "ALTER TABLE live_class_participants ADD COLUMN last_seen_at TEXT",
     "ALTER TABLE subscription_plans ADD COLUMN term_price REAL NOT NULL DEFAULT 0",
     "ALTER TABLE subscription_plans ADD COLUMN billing_model TEXT NOT NULL DEFAULT 'per_student'",
     "ALTER TABLE subscription_plans ADD COLUMN included_features TEXT NOT NULL DEFAULT '[]'",
-    "ALTER TABLE subscriptions ADD COLUMN student_count INTEGER NOT NULL DEFAULT 1"
+    "ALTER TABLE subscriptions ADD COLUMN student_count INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE payments ADD COLUMN idempotency_key TEXT",
+    "ALTER TABLE payments ADD COLUMN provider_reference TEXT",
+    "ALTER TABLE payments ADD COLUMN updated_at TEXT",
+    "ALTER TABLE users ADD COLUMN mfa_type TEXT NOT NULL DEFAULT 'totp_or_code'"
   ];
   for (const stmt of migrations) {
     try {
@@ -1315,8 +1346,8 @@ async function seedIfEmpty() {
   await db.prepare(`
     INSERT INTO schools (id, school_name, school_logo, institution_type, email, phone, address, state, country, timezone, currency, status)
     VALUES
-      ('sch_apex', 'Apex Scholars Academy', '', 'Secondary School', 'admin@apexscholars.edu', '+234 803 555 0142', '14 Admiralty Way, Lekki Phase 1', 'Lagos', 'Nigeria', 'Africa/Lagos', 'NGN', 'active'),
-      ('sch_meridian', 'Meridian Tutorial Centre', '', 'Tutorial Centre', 'hello@meridiantutors.edu', '+234 809 555 0198', '28 Bodija Estate Road', 'Oyo', 'Nigeria', 'Africa/Lagos', 'NGN', 'trial')
+      ('sch_apex', 'Apex Scholars Academy', '', 'Secondary School', 'admin@apexscholars.edunexa.dev', '+234 803 555 0142', '14 Admiralty Way, Lekki Phase 1', 'Lagos', 'Nigeria', 'Africa/Lagos', 'NGN', 'active'),
+      ('sch_meridian', 'Meridian Tutorial Centre', '', 'Tutorial Centre', 'hello@meridiantutors.edunexa.dev', '+234 809 555 0198', '28 Bodija Estate Road', 'Oyo', 'Nigeria', 'Africa/Lagos', 'NGN', 'trial')
   `).run();
   await db.prepare(`
     INSERT INTO subscriptions (id, school_id, plan_id, billing_cycle, student_count, start_date, expiry_date, renewal_date, payment_status, subscription_status, price_locked)
@@ -1330,21 +1361,26 @@ async function seedIfEmpty() {
       ('ail_apex', 'sch_apex', 'plan_premium', 10000, 142, '2027-01-11'),
       ('ail_meridian', 'sch_meridian', 'plan_basic', 0, 0, '2027-03-10')
   `).run();
-  const demoPw = hashPassword("EduNexa2026!");
+  const seedBase = process.env.DEMO_SEED_SECRET || crypto.randomBytes(24).toString("hex");
+  const perAccountPw = (email) => hashPassword(crypto.createHmac("sha256", seedBase).update(email).digest("base64url").slice(0, 16) + "!Aa1");
+  const globalPwRaw = process.env.GLOBAL_ADMIN_BOOTSTRAP_PASSWORD || "";
+  const globalMfaSecret = process.env.GLOBAL_ADMIN_MFA_SECRET || "";
   const insertUser = db.prepare(`
     INSERT INTO users (id, school_id, full_name, email, password_hash, phone, role, admin_role_id, identifier_code, department_name, class_id, designation, account_status, two_factor_enabled, two_factor_secret, last_login)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, datetime('now', '-2 hours'))
   `);
-  await insertUser.run("usr_global", null, "Adaeze Okonkwo", "global@edunexa.edu", demoPw, "+234 800 100 0001", "global_admin", "ar_super", "ENX-GA-001", "Platform Operations", null, "Super Administrator", 1, "482910");
-  await insertUser.run("usr_sadmin", "sch_apex", "Dr. Babatunde Adeyemi", "admin@apexscholars.edu", demoPw, "+234 803 555 0142", "school_admin", null, "APX-ADM-01", "Administration", null, "Principal", 0, "");
-  await insertUser.run("usr_teacher1", "sch_apex", "Mrs. Chidinma Eze", "teacher@apexscholars.edu", demoPw, "+234 803 555 0111", "teacher", null, "APX-STF-014", "Commercial & Sciences", null, "Senior Educator", 0, "");
-  await insertUser.run("usr_teacher2", "sch_apex", "Mr. Emeka Nwosu", "emeka@apexscholars.edu", demoPw, "+234 803 555 0112", "teacher", null, "APX-STF-019", "Mathematics & ICT", null, "Head of STEM", 0, "");
-  await insertUser.run("usr_student1", "sch_apex", "Toluwani Ogunleye", "student@apexscholars.edu", demoPw, "+234 803 555 0201", "student", null, "APX-2026-042", "Commercial & Sciences", "cls_ss2a", "SS2 Student", 0, "");
-  await insertUser.run("usr_student2", "sch_apex", "Zainab Ibrahim", "zainab@apexscholars.edu", demoPw, "+234 803 555 0202", "student", null, "APX-2026-043", "Commercial & Sciences", "cls_ss2a", "SS2 Student", 0, "");
-  await insertUser.run("usr_student3", "sch_apex", "David Okafor", "david@apexscholars.edu", demoPw, "+234 803 555 0203", "student", null, "APX-2026-044", "Commercial & Sciences", "cls_ss2a", "SS2 Student", 0, "");
-  await insertUser.run("usr_parent1", "sch_apex", "Engr. Folake Ogunleye", "parent@apexscholars.edu", demoPw, "+234 803 555 0301", "parent", null, "APX-PAR-042", "", null, "Guardian", 0, "");
-  await insertUser.run("usr_m_admin", "sch_meridian", "Mr. Kunle Balogun", "hello@meridiantutors.edu", demoPw, "+234 809 555 0198", "school_admin", null, "MER-ADM-01", "Management", null, "Centre Director", 0, "");
-  await insertUser.run("usr_m_student", "sch_meridian", "Sade Alabi", "sade@meridiantutors.edu", demoPw, "+234 809 555 0210", "student", null, "MER-2026-009", "JAMB Prep", null, "Candidate", 0, "");
+  if (globalPwRaw.length >= 10) {
+    await insertUser.run("usr_global", null, "Platform Administrator", "admin@edunexa.dev", hashPassword(globalPwRaw), "+234 800 100 0001", "global_admin", "ar_super", "ENX-GA-001", "Platform Operations", null, "Super Administrator", globalMfaSecret ? 1 : 0, globalMfaSecret);
+  }
+  await insertUser.run("usr_sadmin", "sch_apex", "Dr. Babatunde Adeyemi", "admin@apexscholars.edunexa.dev", perAccountPw("admin@apexscholars.edunexa.dev"), "+234 803 555 0142", "school_admin", null, "APX-ADM-01", "Administration", null, "Principal", 0, "");
+  await insertUser.run("usr_teacher1", "sch_apex", "Mrs. Chidinma Eze", "teacher@apexscholars.edunexa.dev", perAccountPw("teacher@apexscholars.edunexa.dev"), "+234 803 555 0111", "teacher", null, "APX-STF-014", "Commercial & Sciences", null, "Senior Educator", 0, "");
+  await insertUser.run("usr_teacher2", "sch_apex", "Mr. Emeka Nwosu", "emeka@apexscholars.edunexa.dev", perAccountPw("emeka@apexscholars.edunexa.dev"), "+234 803 555 0112", "teacher", null, "APX-STF-019", "Mathematics & ICT", null, "Head of STEM", 0, "");
+  await insertUser.run("usr_student1", "sch_apex", "Toluwani Ogunleye", "student@apexscholars.edunexa.dev", perAccountPw("student@apexscholars.edunexa.dev"), "+234 803 555 0201", "student", null, "APX-2026-042", "Commercial & Sciences", "cls_ss2a", "SS2 Student", 0, "");
+  await insertUser.run("usr_student2", "sch_apex", "Zainab Ibrahim", "zainab@apexscholars.edunexa.dev", perAccountPw("zainab@apexscholars.edunexa.dev"), "+234 803 555 0202", "student", null, "APX-2026-043", "Commercial & Sciences", "cls_ss2a", "SS2 Student", 0, "");
+  await insertUser.run("usr_student3", "sch_apex", "David Okafor", "david@apexscholars.edunexa.dev", perAccountPw("david@apexscholars.edunexa.dev"), "+234 803 555 0203", "student", null, "APX-2026-044", "Commercial & Sciences", "cls_ss2a", "SS2 Student", 0, "");
+  await insertUser.run("usr_parent1", "sch_apex", "Engr. Folake Ogunleye", "parent@apexscholars.edunexa.dev", perAccountPw("parent@apexscholars.edunexa.dev"), "+234 803 555 0301", "parent", null, "APX-PAR-042", "", null, "Guardian", 0, "");
+  await insertUser.run("usr_m_admin", "sch_meridian", "Mr. Kunle Balogun", "hello@meridiantutors.edunexa.dev", perAccountPw("hello@meridiantutors.edunexa.dev"), "+234 809 555 0198", "school_admin", null, "MER-ADM-01", "Management", null, "Centre Director", 0, "");
+  await insertUser.run("usr_m_student", "sch_meridian", "Sade Alabi", "sade@meridiantutors.edunexa.dev", perAccountPw("sade@meridiantutors.edunexa.dev"), "+234 809 555 0210", "student", null, "MER-2026-009", "JAMB Prep", null, "Candidate", 0, "");
   await db.prepare(`INSERT INTO parent_student_links (id, school_id, parent_id, student_id, relationship) VALUES ('psl_1', 'sch_apex', 'usr_parent1', 'usr_student1', 'Mother')`).run();
   await db.prepare(`
     INSERT INTO academic_sessions (id, school_id, name, start_date, end_date, is_active, status)
@@ -1410,7 +1446,11 @@ Module 3: Statistics', '/src/assets/images/course_mathematics_stem_1797934101365
       ('les_2', 'sch_apex', 'crs_acc', 'Ledgers', 'Preparing the Trial Balance', 'Step-by-step guide to extracting ledger balances, checking debit/credit totals, and identifying compensating errors.', 2400, 2, 1),
       ('les_3', 'sch_apex', 'crs_acc', 'Adjustments', 'Straight-Line vs Reducing Balance Depreciation', 'Calculate annual depreciation charges, accumulated depreciation schedules, and net book value reporting.', 2100, 3, 1),
       ('les_4', 'sch_apex', 'crs_mth', 'Calculus', 'First Principles & Power Rule Differentiation', 'Differentiate polynomial and rational expressions with worked exam problems.', 2700, 1, 1),
-      ('les_5', 'sch_apex', 'crs_csc', 'Databases', 'Relational Design & SQL Normalization', 'Master 1NF, 2NF, 3NF, primary keys, foreign keys, and tenant-safe queries.', 2250, 1, 1)
+      ('les_csc_w1', 'sch_apex', 'crs_csc', 'Data Models', 'Week 1: Structured Data Models & ER Diagrams', 'Compare hierarchical, document, and relational data models. Map entities, attributes, cardinalities, and one-to-many school schemas.', 1950, 1, 1),
+      ('les_5', 'sch_apex', 'crs_csc', 'Databases', 'Week 2: Relational Design & SQL Normalization', 'Master 1NF, 2NF, 3NF, primary keys, foreign keys, and tenant-safe queries.', 2250, 2, 1),
+      ('les_csc_w3', 'sch_apex', 'crs_csc', 'Algorithms', 'Week 3: Algorithm Efficiency & Big-O Analysis', 'Analyze time and space complexity across linear search, binary search, sorting algorithms, and database index lookups.', 2400, 3, 1),
+      ('les_csc_w4', 'sch_apex', 'crs_csc', 'Networking', 'Week 4: Networking Basics, HTTP & DNS', 'Understand IP addressing, DNS resolution, HTTPS/TLS encryption, REST APIs, and how browsers connect securely to cloud apps.', 2100, 4, 1),
+      ('les_csc_w5', 'sch_apex', 'crs_csc', 'Security', 'Week 5: Application Security & Multi-Tenant Privacy', 'Apply password hashing, least-privilege role checks, server-side input validation, MFA, and institutional tenant isolation.', 2340, 5, 1)
   `).run();
   await db.prepare(`
     INSERT INTO learning_materials (id, school_id, course_id, uploaded_by, title, description, file_type, file_size_kb, file_url, allow_download, moderation_status)
@@ -1617,25 +1657,35 @@ Module 3: Statistics', '/src/assets/images/course_mathematics_stem_1797934101365
       ('ntf_5', 'sch_apex', 'usr_teacher1', 'submission', 'New Assignment Submission', 'Zainab Ibrahim submitted Depreciation Schedule Case Study.', 'assignments', 0),
       ('ntf_6', 'sch_apex', 'usr_parent1', 'fee', 'Tuition Balance Reminder', '\u20A650,000 remains on Toluwani Ogunleye''s First Term Tuition invoice.', 'fees', 0)
   `).run();
+  const hasGlobalSeed = globalPwRaw.length >= 10;
   await db.prepare(`
     INSERT INTO support_tickets (id, ticket_ref, school_id, user_id, subject, description, category, priority, status, assigned_to)
     VALUES
-      ('tkt_1', 'ENX-TKT-1042', 'sch_apex', 'usr_sadmin', 'Custom Report Card Crest Placement', 'Requesting confirmation on PNG dimensions for uploading our school crest onto printed report cards.', 'Academic Setup', 'medium', 'in_progress', 'usr_global'),
+      ('tkt_1', 'ENX-TKT-1042', 'sch_apex', 'usr_sadmin', 'Custom Report Card Crest Placement', 'Requesting confirmation on PNG dimensions for uploading our school crest onto printed report cards.', 'Academic Setup', 'medium', 'in_progress', ?),
       ('tkt_2', 'ENX-TKT-1043', 'sch_meridian', 'usr_m_admin', 'Upgrade Quote for Standard Plan', 'We expect 180 JAMB candidates next term and want to review quarterly per-student pricing (\u20A63,000/student) with WELCOME20.', 'Billing', 'high', 'open', NULL)
-  `).run();
+  `).run(hasGlobalSeed ? "usr_global" : null);
   await db.prepare(`
     INSERT INTO ticket_messages (id, ticket_id, sender_id, message)
-    VALUES
-      ('tm_1', 'tkt_1', 'usr_sadmin', 'Hello team, please advise on optimal logo aspect ratio for A4 report cards.'),
-      ('tm_2', 'tkt_1', 'usr_global', 'We recommend a square or 4:1 transparent PNG at 300 DPI. You can update it under School Settings.')
+    VALUES ('tm_1', 'tkt_1', 'usr_sadmin', 'Hello team, please advise on optimal logo aspect ratio for A4 report cards.')
   `).run();
+  if (hasGlobalSeed) {
+    await db.prepare(`
+      INSERT INTO ticket_messages (id, ticket_id, sender_id, message)
+      VALUES ('tm_2', 'tkt_1', 'usr_global', 'We recommend a square or 4:1 transparent PNG at 300 DPI. You can update it under School Settings.')
+    `).run();
+  }
   await db.prepare(`
     INSERT INTO audit_logs (id, school_id, administrator_id, administrator_name, action, resource_type, resource_id, previous_value, new_value, reason)
-    VALUES
-      ('aud_1', 'sch_apex', 'usr_sadmin', 'Dr. Babatunde Adeyemi', 'result.published', 'student_result', 'res_1', 'approved', 'published', 'End of First Term release'),
-      ('aud_2', 'sch_apex', 'usr_global', 'Adaeze Okonkwo', 'subscription.verified', 'subscription', 'sub_apex', 'pending', 'active', 'Annual bank transfer verified'),
-      ('aud_3', NULL, 'usr_global', 'Adaeze Okonkwo', 'feature_flag.updated', 'feature_flag', 'ff_ai', 'disabled', 'enabled', 'Platform AI rollout enabled')
+    VALUES ('aud_1', 'sch_apex', 'usr_sadmin', 'Dr. Babatunde Adeyemi', 'result.published', 'student_result', 'res_1', 'approved', 'published', 'End of First Term release')
   `).run();
+  if (hasGlobalSeed) {
+    await db.prepare(`
+      INSERT INTO audit_logs (id, school_id, administrator_id, administrator_name, action, resource_type, resource_id, previous_value, new_value, reason)
+      VALUES
+        ('aud_2', 'sch_apex', 'usr_global', 'Platform Administrator', 'subscription.verified', 'subscription', 'sub_apex', 'pending', 'active', 'Annual bank transfer verified'),
+        ('aud_3', NULL, 'usr_global', 'Platform Administrator', 'feature_flag.updated', 'feature_flag', 'ff_ai', 'disabled', 'enabled', 'Platform AI rollout enabled')
+    `).run();
+  }
   await db.prepare(`
     INSERT INTO ai_requests (id, school_id, user_id, module, request_type, provider, model, usage_amount, estimated_cost, latency_ms, status)
     VALUES
@@ -1646,7 +1696,7 @@ Module 3: Statistics', '/src/assets/images/course_mathematics_stem_1797934101365
   const settings = [
     ["platform_name", "EduNexa"],
     ["platform_description", "Integrated multi-tenant video learning, live classroom, and school management platform."],
-    ["contact_email", "support@edunexa.edu"],
+    ["contact_email", "support@edunexa.dev"],
     ["support_phone", "+234 800 EDUNEXA"],
     ["default_timezone", "Africa/Lagos"],
     ["default_currency", "NGN"],
@@ -1655,6 +1705,35 @@ Module 3: Statistics', '/src/assets/images/course_mathematics_stem_1797934101365
   const insertSet = db.prepare("INSERT INTO platform_settings (key, value) VALUES (?, ?)");
   for (const [k, v] of settings) await insertSet.run(k, v);
 }
+async function syncCourseLessons() {
+  const csc = await db.prepare(`SELECT id, school_id FROM courses WHERE id = 'crs_csc'`).get();
+  if (!csc) return;
+  const cscLessons = [
+    ["les_csc_w1", "Data Models", "Week 1: Structured Data Models & ER Diagrams", "Compare hierarchical, document, and relational data models. Map entities, attributes, cardinalities, and one-to-many school schemas.", 1950, 1],
+    ["les_5", "Databases", "Week 2: Relational Design & SQL Normalization", "Master 1NF, 2NF, 3NF, primary keys, foreign keys, and tenant-safe queries.", 2250, 2],
+    ["les_csc_w3", "Algorithms", "Week 3: Algorithm Efficiency & Big-O Analysis", "Analyze time and space complexity across linear search, binary search, sorting algorithms, and database index lookups.", 2400, 3],
+    ["les_csc_w4", "Networking", "Week 4: Networking Basics, HTTP & DNS", "Understand IP addressing, DNS resolution, HTTPS/TLS encryption, REST APIs, and how browsers connect securely to cloud apps.", 2100, 4],
+    ["les_csc_w5", "Security", "Week 5: Application Security & Multi-Tenant Privacy", "Apply password hashing, least-privilege role checks, server-side input validation, MFA, and institutional tenant isolation.", 2340, 5]
+  ];
+  for (const [id, topic, title, content, duration, sortOrder] of cscLessons) {
+    const existing = await db.prepare("SELECT id FROM lessons WHERE id = ?").get(id);
+    if (!existing) {
+      await db.prepare(`
+        INSERT INTO lessons (id, school_id, course_id, topic_name, title, content, duration_seconds, sort_order, is_published)
+        VALUES (?, ?, 'crs_csc', ?, ?, ?, ?, ?, 1)
+      `).run(id, csc.school_id, topic, title, content, duration, sortOrder);
+    } else if (id === "les_5") {
+      await db.prepare(`UPDATE lessons SET title = ?, sort_order = 2, topic_name = 'Databases' WHERE id = 'les_5'`).run(title);
+    }
+  }
+}
+async function syncContactSettings() {
+  try {
+    await db.prepare(`UPDATE platform_settings SET value = 'support@edunexa.dev', updated_at = datetime('now') WHERE key = 'contact_email' AND value LIKE '%.edu'`).run();
+    await db.prepare(`UPDATE support_tickets SET description = REPLACE(description, 'edunexa.edu', 'edunexa.dev') WHERE description LIKE '%edunexa.edu%'`).run();
+  } catch {
+  }
+}
 var initPromise = null;
 function ensureDbReady() {
   if (!initPromise) {
@@ -1662,6 +1741,8 @@ function ensureDbReady() {
       await initSchema();
       await seedIfEmpty();
       await syncSubscriptionPlans();
+      await syncCourseLessons();
+      await syncContactSettings();
     })().catch((err) => {
       initPromise = null;
       throw err;
@@ -1796,6 +1877,88 @@ async function recordAudit(user, action, resourceType, resourceId, previousValue
     reason
   );
 }
+function validatePasswordPolicy(password) {
+  const checks = {
+    minLength: password.length >= 10,
+    uppercase: /[A-Z]/.test(password),
+    lowercase: /[a-z]/.test(password),
+    number: /\d/.test(password),
+    symbol: /[^A-Za-z0-9]/.test(password)
+  };
+  const valid = Object.values(checks).every(Boolean);
+  return {
+    valid,
+    checks,
+    message: valid ? "Strong password." : "Password must be at least 10 characters and include an uppercase letter, lowercase letter, number, and symbol."
+  };
+}
+var BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function generateBase32Secret(byteLength = 20) {
+  const bytes = crypto2.randomBytes(byteLength);
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const b of bytes) {
+    value = value << 8 | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[value >>> bits - 5 & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[value << 5 - bits & 31];
+  }
+  return out;
+}
+function decodeBase32(secret) {
+  const clean = secret.toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) continue;
+    value = value << 5 | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push(value >>> bits - 8 & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+function generateTotpCode(base32Secret, counterOffset = 0) {
+  const key = decodeBase32(base32Secret);
+  if (key.length === 0) return "";
+  const counter = Math.floor(Date.now() / 3e4) + counterOffset;
+  const buf = Buffer.alloc(8);
+  buf.writeUInt32BE(Math.floor(counter / 4294967296), 0);
+  buf.writeUInt32BE(counter >>> 0, 4);
+  const hmac = crypto2.createHmac("sha1", key).update(buf).digest();
+  const offset = hmac[hmac.length - 1] & 15;
+  const code = ((hmac[offset] & 127) << 24 | (hmac[offset + 1] & 255) << 16 | (hmac[offset + 2] & 255) << 8 | hmac[offset + 3] & 255) % 1e6;
+  return String(code).padStart(6, "0");
+}
+function verifyMfaCode(storedSecret, submittedCode) {
+  const secret = (storedSecret || "").trim();
+  const code = (submittedCode || "").trim();
+  if (!secret || !/^\d{6}$/.test(code)) return false;
+  if (/^\d{6}$/.test(secret)) {
+    return crypto2.timingSafeEqual(Buffer.from(secret), Buffer.from(code));
+  }
+  for (const drift of [-1, 0, 1]) {
+    const candidate = generateTotpCode(secret, drift);
+    if (candidate.length === 6 && crypto2.timingSafeEqual(Buffer.from(candidate), Buffer.from(code))) {
+      return true;
+    }
+  }
+  return false;
+}
+function buildOtpAuthUri(email, base32Secret, issuer = "EduNexa") {
+  const label = encodeURIComponent(`${issuer}:${email}`);
+  return `otpauth://totp/${label}?secret=${encodeURIComponent(base32Secret)}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+}
 var rateBuckets = /* @__PURE__ */ new Map();
 function rateLimit(bucket, maxRequests, windowMs) {
   return (req, res, next) => {
@@ -1803,12 +1966,22 @@ function rateLimit(bucket, maxRequests, windowMs) {
     const key = `${bucket}:${ip}`;
     const now = Date.now();
     const list = (rateBuckets.get(key) || []).filter((t) => now - t < windowMs);
+    const remaining = Math.max(0, maxRequests - list.length);
+    res.setHeader("X-RateLimit-Limit", String(maxRequests));
+    res.setHeader("X-RateLimit-Remaining", String(remaining));
     if (list.length >= maxRequests) {
-      res.status(429).json({ error: "Too many requests. Please wait a moment and try again." });
+      const oldest = list[0] ?? now;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - now) / 1e3));
+      res.setHeader("Retry-After", String(retryAfterSeconds));
+      res.status(429).json({
+        error: `Too many requests. Please wait ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"} and try again.`,
+        retryAfterSeconds
+      });
       return;
     }
     list.push(now);
     rateBuckets.set(key, list);
+    res.setHeader("X-RateLimit-Remaining", String(Math.max(0, maxRequests - list.length)));
     next();
   };
 }
@@ -1896,7 +2069,7 @@ publicAndAuthRouter.post("/public/register-school", rateLimit("reg_school", 5, 6
     timezone: z.string().trim().min(2).max(80).optional().default("Africa/Lagos"),
     adminName: z.string().trim().min(2).max(120),
     adminEmail: z.string().trim().email(),
-    adminPassword: z.string().min(8).max(100),
+    adminPassword: z.string().min(10).max(128),
     planId: z.string().trim().default("plan_basic"),
     billingCycle: z.enum(["monthly", "quarterly"]).default("monthly"),
     studentCount: z.coerce.number().int().min(1).max(5e4).default(100),
@@ -1904,10 +2077,15 @@ publicAndAuthRouter.post("/public/register-school", rateLimit("reg_school", 5, 6
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: "Please check your institution details and ensure password is at least 8 characters." });
+    res.status(400).json({ error: "Please check your institution details and ensure the administrator password meets the strength requirements." });
     return;
   }
   const d = parsed.data;
+  const pwCheck = validatePasswordPolicy(d.adminPassword);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
+    return;
+  }
   const dupSchool = await db.prepare("SELECT id FROM schools WHERE LOWER(email) = LOWER(?)").get(d.schoolEmail);
   if (dupSchool) {
     res.status(409).json({ error: "An institution with this email is already registered." });
@@ -1992,56 +2170,8 @@ publicAndAuthRouter.post("/public/register-school", rateLimit("reg_school", 5, 6
     message: `Institution registered on the ${chosenPlan.name} plan (${d.studentCount} students, ${d.billingCycle === "quarterly" ? "per term" : "monthly"} \u2014 teachers included free). Total due: \u20A6${totalAmount.toLocaleString("en-NG")}. Verification and payment confirmation are required to activate full access.`
   });
 }));
-publicAndAuthRouter.post("/auth/login", rateLimit("login", 25, 6e4), asyncHandler(async (req, res) => {
-  const schema = z.object({
-    email: z.string().trim().email(),
-    password: z.string().min(1)
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "Incorrect email or password." });
-    return;
-  }
-  const user = await db.prepare(`
-    SELECT u.*, sc.school_name, COALESCE(sc.timezone, 'Africa/Lagos') as timezone
-    FROM users u
-    LEFT JOIN schools sc ON sc.id = u.school_id
-    WHERE LOWER(u.email) = LOWER(?)
-  `).get(parsed.data.email);
-  if (!user) {
-    res.status(401).json({ error: "Incorrect email or password." });
-    return;
-  }
-  if (user.account_status !== "active") {
-    res.status(403).json({
-      error: `This account is currently ${user.account_status}. Please contact your school administrator or support@edunexa.edu.`
-    });
-    return;
-  }
-  if (user.locked_until && new Date(String(user.locked_until)).getTime() > Date.now()) {
-    res.status(423).json({
-      error: String(user.lock_reason || "Account temporarily locked after repeated failed sign-in attempts. Please wait 15 minutes or contact support@edunexa.edu.")
-    });
-    return;
-  }
-  const ok = verifyPassword(parsed.data.password, String(user.password_hash));
-  if (!ok) {
-    const nextAttempts = Number(user.failed_login_attempts || 0) + 1;
-    if (nextAttempts >= 5) {
-      const lockUntil = new Date(Date.now() + 15 * 6e4).toISOString();
-      const reason = "Account temporarily locked after 5 failed sign-in attempts. Try again in 15 minutes or contact support@edunexa.edu.";
-      await db.prepare("UPDATE users SET failed_login_attempts = ?, locked_until = ?, lock_reason = ? WHERE id = ?").run(nextAttempts, lockUntil, reason, String(user.id));
-      res.status(423).json({ error: reason });
-      return;
-    }
-    await db.prepare("UPDATE users SET failed_login_attempts = ? WHERE id = ?").run(nextAttempts, String(user.id));
-    res.status(401).json({ error: "Incorrect email or password." });
-    return;
-  }
-  await db.prepare(`UPDATE users SET failed_login_attempts = 0, locked_until = NULL, lock_reason = NULL, last_login = datetime('now') WHERE id = ?`).run(String(user.id));
-  const requires2fa = user.role === "global_admin" && Number(user.two_factor_enabled) === 1;
-  const session = await createSession(String(user.id), !requires2fa, String(req.ip || ""), String(req.headers["user-agent"] || ""));
-  const safeUser = {
+function buildSafeUser(user) {
+  return {
     id: String(user.id),
     school_id: user.school_id ? String(user.school_id) : null,
     full_name: String(user.full_name),
@@ -2054,27 +2184,169 @@ publicAndAuthRouter.post("/auth/login", rateLimit("login", 25, 6e4), asyncHandle
     class_id: user.class_id ? String(user.class_id) : null,
     designation: user.designation ? String(user.designation) : null,
     school_name: user.school_name ? String(user.school_name) : null,
-    timezone: String(user.timezone || "Africa/Lagos")
+    timezone: String(user.timezone || "Africa/Lagos"),
+    two_factor_enabled: Number(user.two_factor_enabled || 0)
   };
+}
+async function handleCredentialVerification(req, email, password, portalScope) {
+  const user = await db.prepare(`
+    SELECT u.*, sc.school_name, COALESCE(sc.timezone, 'Africa/Lagos') as timezone
+    FROM users u
+    LEFT JOIN schools sc ON sc.id = u.school_id
+    WHERE LOWER(u.email) = LOWER(?)
+  `).get(email);
+  if (!user) {
+    return { status: 401, body: { error: "Incorrect email or password." } };
+  }
+  if (portalScope === "standard" && user.role === "global_admin") {
+    return {
+      status: 403,
+      body: { error: "Platform administrator accounts must sign in through the dedicated administrator portal." }
+    };
+  }
+  if (portalScope === "global_admin" && user.role !== "global_admin") {
+    return {
+      status: 403,
+      body: { error: "This portal is restricted to platform administrators. Please use the standard EduNexa sign-in page." }
+    };
+  }
+  if (user.account_status !== "active") {
+    return {
+      status: 403,
+      body: { error: `This account is currently ${user.account_status}. Please contact your school administrator or support@edunexa.dev.` }
+    };
+  }
+  if (user.locked_until && new Date(String(user.locked_until)).getTime() > Date.now()) {
+    const lockedUntil = String(user.locked_until);
+    const remainingSec = Math.max(1, Math.ceil((new Date(lockedUntil).getTime() - Date.now()) / 1e3));
+    return {
+      status: 423,
+      body: {
+        error: String(user.lock_reason || "Account temporarily locked after repeated failed sign-in attempts. Please wait 15 minutes or contact support@edunexa.dev."),
+        lockedUntil,
+        retryAfterSeconds: remainingSec
+      }
+    };
+  }
+  const ok = verifyPassword(password, String(user.password_hash));
+  if (!ok) {
+    const nextAttempts = Number(user.failed_login_attempts || 0) + 1;
+    if (nextAttempts >= 5) {
+      const lockUntil = new Date(Date.now() + 15 * 6e4).toISOString();
+      const reason = "Account temporarily locked after 5 failed sign-in attempts. Try again in 15 minutes or contact support@edunexa.dev.";
+      await db.prepare("UPDATE users SET failed_login_attempts = ?, locked_until = ?, lock_reason = ? WHERE id = ?").run(nextAttempts, lockUntil, reason, String(user.id));
+      return { status: 423, body: { error: reason, lockedUntil: lockUntil, retryAfterSeconds: 900, attemptsRemaining: 0 } };
+    }
+    const attemptsRemaining = Math.max(0, 5 - nextAttempts);
+    await db.prepare("UPDATE users SET failed_login_attempts = ? WHERE id = ?").run(nextAttempts, String(user.id));
+    return {
+      status: 401,
+      body: {
+        error: `Incorrect email or password. ${attemptsRemaining} attempt${attemptsRemaining === 1 ? "" : "s"} remaining before temporary lockout.`,
+        attemptsRemaining
+      }
+    };
+  }
+  await db.prepare(`UPDATE users SET failed_login_attempts = 0, locked_until = NULL, lock_reason = NULL, last_login = datetime('now') WHERE id = ?`).run(String(user.id));
+  const requires2fa = Number(user.two_factor_enabled) === 1;
+  const session = await createSession(String(user.id), !requires2fa, String(req.ip || ""), String(req.headers["user-agent"] || ""));
+  const safeUser = buildSafeUser(user);
   if (requires2fa) {
-    res.json({
-      requires2fa: true,
-      pendingToken: session.token,
-      message: "Enter your 6-digit authenticator verification code to continue."
-    });
+    return {
+      status: 200,
+      body: {
+        requires2fa: true,
+        pendingToken: session.token,
+        message: "Enter the 6-digit verification code from your authenticator app to continue."
+      }
+    };
+  }
+  await recordAudit(
+    safeUser,
+    portalScope === "global_admin" ? "auth.global_admin_login" : "auth.login",
+    "user",
+    safeUser.id,
+    "",
+    "Signed in",
+    "Password verified",
+    safeUser.school_id
+  );
+  return {
+    status: 200,
+    body: {
+      token: session.token,
+      expiresAt: session.expiresAt,
+      user: safeUser
+    }
+  };
+}
+publicAndAuthRouter.post("/auth/login", rateLimit("login", 20, 6e4), asyncHandler(async (req, res) => {
+  const parsed = z.object({ email: z.string().trim().email(), password: z.string().min(1) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Please enter a valid email address and password." });
     return;
   }
-  await recordAudit(safeUser, "auth.login", "user", safeUser.id, "", "Signed in", "Password verified", safeUser.school_id);
-  res.json({
-    token: session.token,
-    expiresAt: session.expiresAt,
-    user: safeUser
+  const result = await handleCredentialVerification(req, parsed.data.email, parsed.data.password, "standard");
+  res.status(result.status).json(result.body);
+}));
+publicAndAuthRouter.post("/auth/global-admin/login", rateLimit("global_login", 10, 6e4), asyncHandler(async (req, res) => {
+  const parsed = z.object({ email: z.string().trim().email(), password: z.string().min(1) }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Please enter a valid administrator email and password." });
+    return;
+  }
+  const result = await handleCredentialVerification(req, parsed.data.email, parsed.data.password, "global_admin");
+  res.status(result.status).json(result.body);
+}));
+publicAndAuthRouter.get("/auth/global-admin/bootstrap-status", asyncHandler(async (_req, res) => {
+  const row = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'global_admin'`).get();
+  res.json({ needsBootstrap: (row?.c ?? 0) === 0 });
+}));
+publicAndAuthRouter.post("/auth/global-admin/bootstrap", rateLimit("global_bootstrap", 5, 6e4), asyncHandler(async (req, res) => {
+  const existing = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'global_admin'`).get();
+  if ((existing?.c ?? 0) > 0) {
+    res.status(403).json({ error: "Platform administrator is already configured. Please sign in normally." });
+    return;
+  }
+  const schema = z.object({
+    fullName: z.string().trim().min(2).max(120),
+    email: z.string().trim().email(),
+    password: z.string().min(10).max(128)
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Please complete all fields with a strong password." });
+    return;
+  }
+  const pwCheck = validatePasswordPolicy(parsed.data.password);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
+    return;
+  }
+  const dup = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(parsed.data.email);
+  if (dup) {
+    res.status(409).json({ error: "An account with this email already exists." });
+    return;
+  }
+  const id = newId("usr");
+  const mfaSecret = generateBase32Secret();
+  await db.prepare(`
+    INSERT INTO users (id, school_id, full_name, email, password_hash, phone, role, admin_role_id, identifier_code, department_name, designation, account_status, two_factor_enabled, two_factor_secret, mfa_type)
+    VALUES (?, NULL, ?, ?, ?, '', 'global_admin', 'ar_super', 'ENX-GA-001', 'Platform Operations', 'Super Administrator', 'active', 1, ?, 'totp')
+  `).run(id, parsed.data.fullName, parsed.data.email.toLowerCase(), hashPassword(parsed.data.password), mfaSecret);
+  const otpauthUri = buildOtpAuthUri(parsed.data.email.toLowerCase(), mfaSecret);
+  await recordAudit(null, "auth.global_admin_bootstrapped", "user", id, "", parsed.data.email.toLowerCase(), "First-run administrator setup", null);
+  res.status(201).json({
+    ok: true,
+    mfaSecret,
+    otpauthUri,
+    message: "Platform administrator account created. Save the authenticator secret in your TOTP app before signing in."
   });
 }));
-publicAndAuthRouter.post("/auth/verify-2fa", rateLimit("login_2fa", 15, 6e4), asyncHandler(async (req, res) => {
+publicAndAuthRouter.post("/auth/verify-2fa", rateLimit("login_2fa", 10, 6e4), asyncHandler(async (req, res) => {
   const schema = z.object({
     pendingToken: z.string().min(10),
-    code: z.string().trim().length(6)
+    code: z.string().trim().regex(/^\d{6}$/)
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -2088,29 +2360,70 @@ publicAndAuthRouter.post("/auth/verify-2fa", rateLimit("login_2fa", 15, 6e4), as
   }
   const row = await db.prepare("SELECT two_factor_secret FROM users WHERE id = ?").get(found.user.id);
   const expected = row?.two_factor_secret || "";
-  if (!expected || parsed.data.code !== expected) {
-    res.status(401).json({ error: "Invalid two-factor authentication code." });
+  if (!verifyMfaCode(expected, parsed.data.code)) {
+    await recordAudit(found.user, "auth.mfa_failed", "user", found.user.id, "", "Invalid code", "MFA verification failed", found.user.school_id);
+    res.status(401).json({ error: "Invalid two-factor authentication code. Check your authenticator app and try again." });
     return;
   }
   await db.prepare("UPDATE sessions SET two_factor_verified = 1 WHERE id = ?").run(found.sessionId);
-  await recordAudit(found.user, "auth.global_admin_2fa_verified", "user", found.user.id, "", "Verified", "2FA code matched", null);
+  await recordAudit(found.user, "auth.mfa_verified", "user", found.user.id, "", "Verified", "MFA code verified", found.user.school_id);
   res.json({
     token: parsed.data.pendingToken,
     user: found.user
   });
 }));
+publicAndAuthRouter.get("/auth/mfa/status", requireAuth, asyncHandler(async (req, res) => {
+  const row = await db.prepare("SELECT two_factor_enabled, two_factor_secret, mfa_type FROM users WHERE id = ?").get(req.user.id);
+  const isLegacyStatic = Boolean(row?.two_factor_secret && /^\d{6}$/.test(row.two_factor_secret));
+  res.json({
+    enabled: Number(row?.two_factor_enabled || 0) === 1,
+    mfaType: isLegacyStatic ? "legacy_code" : "totp",
+    needsUpgrade: isLegacyStatic
+  });
+}));
+publicAndAuthRouter.post("/auth/mfa/setup", requireAuth, rateLimit("mfa_setup", 10, 6e4), asyncHandler(async (req, res) => {
+  const secret = generateBase32Secret();
+  const otpauthUri = buildOtpAuthUri(req.user.email, secret);
+  res.json({ secret, otpauthUri, message: "Add this secret to your authenticator app and submit a 6-digit code to activate." });
+}));
+publicAndAuthRouter.post("/auth/mfa/confirm", requireAuth, rateLimit("mfa_confirm", 10, 6e4), asyncHandler(async (req, res) => {
+  const schema = z.object({
+    secret: z.string().trim().min(16).max(64),
+    code: z.string().trim().regex(/^\d{6}$/)
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Provide the setup secret and a 6-digit verification code from your authenticator app." });
+    return;
+  }
+  if (!verifyMfaCode(parsed.data.secret, parsed.data.code)) {
+    res.status(400).json({ error: "That 6-digit code does not match the new authenticator secret. Please try again." });
+    return;
+  }
+  await db.prepare(`UPDATE users SET two_factor_enabled = 1, two_factor_secret = ?, mfa_type = 'totp' WHERE id = ?`).run(
+    parsed.data.secret.toUpperCase(),
+    req.user.id
+  );
+  await recordAudit(req.user, "auth.mfa_updated", "user", req.user.id, "", "TOTP active", "Authenticator MFA enrolled/rotated", req.user.school_id);
+  res.json({ ok: true, message: "Authenticator-based two-factor verification is now active." });
+}));
 publicAndAuthRouter.post("/auth/register", rateLimit("register", 10, 6e4), asyncHandler(async (req, res) => {
   const schema = z.object({
     fullName: z.string().trim().min(2).max(120),
     email: z.string().trim().email(),
-    password: z.string().min(8).max(100),
+    password: z.string().min(10).max(128),
     phone: z.string().trim().max(40).optional().default(""),
     role: z.enum(["student", "teacher", "parent"]),
     schoolId: z.string().trim().optional().default("sch_apex")
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: "Please complete all fields (password must be at least 8 characters)." });
+    res.status(400).json({ error: "Please complete all fields. Password must be at least 10 characters with uppercase, lowercase, number, and symbol." });
+    return;
+  }
+  const pwCheck = validatePasswordPolicy(parsed.data.password);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
     return;
   }
   const dup = await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(parsed.data.email);
@@ -2137,6 +2450,16 @@ publicAndAuthRouter.post("/auth/register", rateLimit("register", 10, 6e4), async
   }
   const session = await createSession(id, true, String(req.ip || ""), String(req.headers["user-agent"] || ""));
   const userObj = await db.prepare(`SELECT id, school_id, full_name, email, phone, role, identifier_code, account_status FROM users WHERE id = ?`).get(id);
+  await recordAudit(
+    { ...userObj, school_id: school.id, full_name: String(userObj.full_name) },
+    "auth.registered",
+    "user",
+    id,
+    "",
+    parsed.data.role,
+    "Self-service registration",
+    school.id
+  );
   res.status(201).json({
     token: session.token,
     user: { ...userObj, school_name: school.school_name, timezone: "Africa/Lagos" }
@@ -2193,11 +2516,16 @@ publicAndAuthRouter.put("/auth/profile", requireAuth, asyncHandler(async (req, r
 publicAndAuthRouter.put("/auth/change-password", requireAuth, asyncHandler(async (req, res) => {
   const schema = z.object({
     currentPassword: z.string().min(1),
-    newPassword: z.string().min(8).max(100)
+    newPassword: z.string().min(10).max(128)
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: "New password must be at least 8 characters." });
+    res.status(400).json({ error: "New password must be at least 10 characters and include uppercase, lowercase, number, and symbol." });
+    return;
+  }
+  const pwCheck = validatePasswordPolicy(parsed.data.newPassword);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
     return;
   }
   const row = await db.prepare("SELECT password_hash FROM users WHERE id = ?").get(req.user.id);
@@ -2206,7 +2534,9 @@ publicAndAuthRouter.put("/auth/change-password", requireAuth, asyncHandler(async
     return;
   }
   await db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(parsed.data.newPassword), req.user.id);
-  res.json({ ok: true, message: "Password updated successfully." });
+  await db.prepare(`UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND id != ? AND revoked_at IS NULL`).run(req.user.id, req.sessionId || "");
+  await recordAudit(req.user, "auth.password_changed", "user", req.user.id, "", "Password updated", "Other sessions revoked", req.user.school_id);
+  res.json({ ok: true, message: "Password updated successfully. Other active sessions have been signed out." });
 }));
 publicAndAuthRouter.get("/public/schools-list", asyncHandler(async (_req, res) => {
   const schools = await db.prepare(`SELECT id, school_name, institution_type FROM schools WHERE status IN ('active','trial') ORDER BY school_name ASC`).all();
@@ -3026,6 +3356,206 @@ academicsRouter.post("/timetable", requireAuth, requireRole("school_admin"), asy
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(id, req.user.school_id, d.classId, d.courseId, d.teacherId, d.dayOfWeek, d.startTime, d.endTime, d.location);
   res.status(201).json({ ok: true, id });
+}));
+function escapeIcsText(val) {
+  return String(val || "").replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+}
+function formatIcsUtc(date) {
+  return date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+}
+function nextWeekdayDate(dayName, hhmm) {
+  const dayMap = {
+    Sunday: { idx: 0, code: "SU" },
+    Monday: { idx: 1, code: "MO" },
+    Tuesday: { idx: 2, code: "TU" },
+    Wednesday: { idx: 3, code: "WE" },
+    Thursday: { idx: 4, code: "TH" },
+    Friday: { idx: 5, code: "FR" },
+    Saturday: { idx: 6, code: "SA" }
+  };
+  const info = dayMap[dayName] || { idx: 1, code: "MO" };
+  const [hStr, mStr] = (hhmm || "09:00").split(":");
+  const now = /* @__PURE__ */ new Date();
+  const diff = (info.idx - now.getUTCDay() + 7) % 7;
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diff, Math.max(0, Number(hStr || 9) - 1), Number(mStr || 0), 0));
+  return { start, byDay: info.code };
+}
+function buildCalendarHash(raw) {
+  return crypto4.createHash("sha256").update(raw).digest("hex");
+}
+academicsRouter.get("/calendar/token", requireAuth, asyncHandler(async (req, res) => {
+  const active = await db.prepare(`
+    SELECT id, label, created_at, last_used_at FROM calendar_feed_tokens
+    WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1
+  `).get(req.user.id);
+  res.json({ active: Boolean(active), feed: active || null });
+}));
+academicsRouter.post("/calendar/token/rotate", requireAuth, asyncHandler(async (req, res) => {
+  const label = String(req.body?.label || "EduNexa Schedule").trim().slice(0, 80);
+  await db.prepare(`UPDATE calendar_feed_tokens SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`).run(req.user.id);
+  const rawToken = crypto4.randomBytes(24).toString("base64url");
+  const tokenHash = buildCalendarHash(rawToken);
+  const id = newId("cft");
+  await db.prepare(`
+    INSERT INTO calendar_feed_tokens (id, user_id, school_id, token_hash, label)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(id, req.user.id, req.user.school_id, tokenHash, label);
+  res.status(201).json({
+    ok: true,
+    id,
+    token: rawToken,
+    feedPath: `/api/calendar/feed/${rawToken}.ics`,
+    message: "New private calendar feed link generated. Previous links have been revoked."
+  });
+}));
+academicsRouter.delete("/calendar/token", requireAuth, asyncHandler(async (req, res) => {
+  await db.prepare(`UPDATE calendar_feed_tokens SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`).run(req.user.id);
+  res.json({ ok: true, message: "Calendar feed access revoked. Existing subscriptions will stop updating." });
+}));
+academicsRouter.get("/calendar/feed/:token.ics", asyncHandler(async (req, res) => {
+  const rawToken = String(req.params.token || "").replace(/\.ics$/i, "").trim();
+  if (!rawToken || rawToken.length < 16) {
+    res.status(404).type("text/plain").send("Calendar feed not found.");
+    return;
+  }
+  const tokenHash = buildCalendarHash(rawToken);
+  const tokenRow = await db.prepare(`
+    SELECT c.id as token_id, c.user_id, c.school_id, u.role, u.class_id, u.full_name, u.account_status,
+           COALESCE(sc.school_name, 'EduNexa') as school_name
+    FROM calendar_feed_tokens c
+    JOIN users u ON u.id = c.user_id
+    LEFT JOIN schools sc ON sc.id = c.school_id
+    WHERE c.token_hash = ? AND c.revoked_at IS NULL
+  `).get(tokenHash);
+  if (!tokenRow || tokenRow.account_status !== "active") {
+    res.status(404).type("text/plain").send("Calendar feed revoked or unavailable.");
+    return;
+  }
+  await db.prepare(`UPDATE calendar_feed_tokens SET last_used_at = datetime('now') WHERE id = ?`).run(tokenRow.token_id);
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//EduNexa//School Schedule//EN",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    `X-WR-CALNAME:${escapeIcsText(`${tokenRow.school_name} \u2014 ${tokenRow.full_name}`)}`,
+    "X-WR-TIMEZONE:Africa/Lagos",
+    "REFRESH-INTERVAL;VALUE=DURATION:PT1H"
+  ];
+  const dtStamp = formatIcsUtc(/* @__PURE__ */ new Date());
+  const pushEvent = (uid, start, end, summary, description, location, rrule) => {
+    lines.push("BEGIN:VEVENT");
+    lines.push(`UID:${uid}@edunexa.dev`);
+    lines.push(`DTSTAMP:${dtStamp}`);
+    lines.push(`DTSTART:${formatIcsUtc(start)}`);
+    lines.push(`DTEND:${formatIcsUtc(end)}`);
+    if (rrule) lines.push(`RRULE:${rrule}`);
+    lines.push(`SUMMARY:${escapeIcsText(summary)}`);
+    lines.push(`DESCRIPTION:${escapeIcsText(description)}`);
+    if (location) lines.push(`LOCATION:${escapeIcsText(location)}`);
+    lines.push("END:VEVENT");
+  };
+  if (tokenRow.school_id) {
+    let classIds = [];
+    if (tokenRow.role === "student" && tokenRow.class_id) {
+      classIds = [tokenRow.class_id];
+    } else if (tokenRow.role === "parent") {
+      const linked = await db.prepare(`
+        SELECT u.class_id FROM parent_student_links l
+        JOIN users u ON u.id = l.student_id
+        WHERE l.parent_id = ? AND l.school_id = ? AND u.class_id IS NOT NULL
+      `).all(tokenRow.user_id, tokenRow.school_id);
+      classIds = Array.from(new Set(linked.map((l) => l.class_id)));
+    }
+    let ttRows = [];
+    if (tokenRow.role === "teacher") {
+      ttRows = await db.prepare(`
+        SELECT t.*, c.title as course_title, c.code as course_code, cl.name as class_name
+        FROM timetable_entries t
+        JOIN courses c ON c.id = t.course_id
+        JOIN classes cl ON cl.id = t.class_id
+        WHERE t.school_id = ? AND t.teacher_id = ?
+      `).all(tokenRow.school_id, tokenRow.user_id);
+    } else if (classIds.length > 0) {
+      const ph = classIds.map(() => "?").join(",");
+      ttRows = await db.prepare(`
+        SELECT t.*, c.title as course_title, c.code as course_code, cl.name as class_name, u.full_name as teacher_name
+        FROM timetable_entries t
+        JOIN courses c ON c.id = t.course_id
+        JOIN classes cl ON cl.id = t.class_id
+        JOIN users u ON u.id = t.teacher_id
+        WHERE t.school_id = ? AND t.class_id IN (${ph})
+      `).all(tokenRow.school_id, ...classIds);
+    } else if (tokenRow.role === "school_admin") {
+      ttRows = await db.prepare(`
+        SELECT t.*, c.title as course_title, c.code as course_code, cl.name as class_name, u.full_name as teacher_name
+        FROM timetable_entries t
+        JOIN courses c ON c.id = t.course_id
+        JOIN classes cl ON cl.id = t.class_id
+        JOIN users u ON u.id = t.teacher_id
+        WHERE t.school_id = ?
+      `).all(tokenRow.school_id);
+    }
+    for (const row of ttRows) {
+      const { start, byDay } = nextWeekdayDate(String(row.day_of_week), String(row.start_time));
+      const [sh, sm] = String(row.start_time || "09:00").split(":").map(Number);
+      const [eh, em] = String(row.end_time || "10:00").split(":").map(Number);
+      const durMin = Math.max(30, eh * 60 + em - (sh * 60 + sm));
+      const end = new Date(start.getTime() + durMin * 6e4);
+      pushEvent(
+        `tt-${String(row.id)}`,
+        start,
+        end,
+        `${String(row.course_code || "")}: ${String(row.course_title || "Class")}`,
+        `Class: ${String(row.class_name || "")}${row.teacher_name ? ` | Instructor: ${String(row.teacher_name)}` : ""}`,
+        String(row.location || tokenRow.school_name),
+        `FREQ=WEEKLY;BYDAY=${byDay};COUNT=14`
+      );
+    }
+    const liveRows = await db.prepare(`
+      SELECT id, title, description, scheduled_start, scheduled_end FROM live_classes
+      WHERE school_id = ? AND status IN ('scheduled', 'live')
+      ORDER BY scheduled_start ASC LIMIT 20
+    `).all(tokenRow.school_id);
+    for (const lc of liveRows) {
+      const start = new Date(String(lc.scheduled_start));
+      const end = new Date(String(lc.scheduled_end));
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) continue;
+      pushEvent(
+        `lc-${String(lc.id)}`,
+        start,
+        end,
+        `Live Class: ${String(lc.title)}`,
+        String(lc.description || "Join inside EduNexa"),
+        `${tokenRow.school_name} Online Classroom`
+      );
+    }
+    const asgRows = await db.prepare(`
+      SELECT a.id, a.title, a.deadline, c.title as course_title
+      FROM assignments a
+      JOIN courses c ON c.id = a.course_id
+      WHERE a.school_id = ? AND a.status = 'published'
+      ORDER BY a.deadline ASC LIMIT 20
+    `).all(tokenRow.school_id);
+    for (const a of asgRows) {
+      const due = new Date(String(a.deadline));
+      if (Number.isNaN(due.getTime())) continue;
+      const start = new Date(due.getTime() - 30 * 6e4);
+      pushEvent(
+        `asg-${String(a.id)}`,
+        start,
+        due,
+        `Due: ${String(a.title)}`,
+        `Course: ${String(a.course_title || "")}. Submit inside EduNexa.`,
+        "EduNexa Assignments"
+      );
+    }
+  }
+  lines.push("END:VCALENDAR");
+  res.setHeader("Content-Type", "text/calendar; charset=utf-8");
+  res.setHeader("Content-Disposition", 'inline; filename="edunexa-schedule.ics"');
+  res.setHeader("Cache-Control", "no-store");
+  res.send(lines.join("\r\n") + "\r\n");
 }));
 academicsRouter.get("/attendance", requireAuth, asyncHandler(async (req, res) => {
   const u = req.user;
@@ -4365,6 +4895,11 @@ adminAndAiRouter.post("/fees/invoices", requireAuth, requireRole("school_admin")
     res.status(404).json({ error: "Fee category not found." });
     return;
   }
+  const targetStudent = await db.prepare(`SELECT id FROM users WHERE id = ? AND school_id = ? AND role = 'student'`).get(parsed.data.studentId, req.user.school_id);
+  if (!targetStudent) {
+    res.status(404).json({ error: "Student not found in your institution." });
+    return;
+  }
   const id = newId("sf");
   const invNum = `INV-${Date.now().toString().slice(-6)}-${crypto5.randomInt(10, 99)}`;
   await db.prepare(`
@@ -4373,6 +4908,16 @@ adminAndAiRouter.post("/fees/invoices", requireAuth, requireRole("school_admin")
   `).run(id, req.user.school_id, parsed.data.studentId, parsed.data.categoryId, invNum, cat.amount, cat.due_date);
   res.status(201).json({ ok: true, id, invoiceNumber: invNum });
 }));
+async function canAccessStudentFee(user, invoice) {
+  if (invoice.school_id !== user.school_id) return false;
+  if (user.role === "school_admin") return true;
+  if (user.role === "student") return String(invoice.student_id) === user.id;
+  if (user.role === "parent") {
+    const link = await db.prepare(`SELECT id FROM parent_student_links WHERE parent_id = ? AND student_id = ? AND school_id = ?`).get(user.id, String(invoice.student_id), user.school_id);
+    return Boolean(link);
+  }
+  return false;
+}
 adminAndAiRouter.post("/fees/invoices/:id/manual-payment", requireAuth, requireRole("school_admin"), asyncHandler(async (req, res) => {
   const inv = await db.prepare("SELECT * FROM student_fees WHERE id = ? AND school_id = ?").get(req.params.id, req.user.school_id);
   if (!inv) {
@@ -4389,20 +4934,21 @@ adminAndAiRouter.post("/fees/invoices/:id/manual-payment", requireAuth, requireR
     res.status(400).json({ error: "Enter a valid amount and supporting evidence note." });
     return;
   }
-  const ref = `ENX-MAN-${Date.now().toString().slice(-8)}`;
+  const ref = `ENX-MAN-${Date.now().toString().slice(-8)}-${crypto5.randomInt(10, 99)}`;
   const newPaid = Math.min(Number(inv.amount_due), Number(inv.amount_paid) + parsed.data.amount);
   const newStatus = newPaid >= Number(inv.amount_due) ? "paid" : "partial";
+  const payId = newId("pay");
   await db.prepare(`
-    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status, evidence_note, verified_at)
-    VALUES (?, ?, ?, ?, ?, 'NGN', ?, 'school_fee', 'successful', ?, datetime('now'))
-  `).run(newId("pay"), req.user.school_id, req.params.id, ref, parsed.data.amount, parsed.data.paymentMethod, parsed.data.evidenceNote);
+    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status, evidence_note, verified_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'NGN', ?, 'school_fee', 'successful', ?, datetime('now'), datetime('now'))
+  `).run(payId, req.user.school_id, req.params.id, ref, parsed.data.amount, parsed.data.paymentMethod, parsed.data.evidenceNote);
   await db.prepare("UPDATE student_fees SET amount_paid = ?, status = ? WHERE id = ?").run(newPaid, newStatus, req.params.id);
   await recordAudit(req.user, "payment.manual_recorded", "student_fee", req.params.id, String(inv.amount_paid), String(newPaid), parsed.data.evidenceNote);
-  res.json({ ok: true, reference: ref, status: newStatus });
+  res.json({ ok: true, id: payId, reference: ref, status: newStatus });
 }));
 adminAndAiRouter.post("/fees/invoices/:id/initiate", requireAuth, requireRole("student", "parent"), asyncHandler(async (req, res) => {
   const inv = await db.prepare("SELECT * FROM student_fees WHERE id = ? AND school_id = ?").get(req.params.id, req.user.school_id);
-  if (!inv) {
+  if (!inv || !await canAccessStudentFee(req.user, inv)) {
     res.status(404).json({ error: "Invoice not found." });
     return;
   }
@@ -4411,58 +4957,278 @@ adminAndAiRouter.post("/fees/invoices/:id/initiate", requireAuth, requireRole("s
     res.status(400).json({ error: "Invoice is already paid." });
     return;
   }
+  const idempotencyKey = typeof req.body?.idempotencyKey === "string" ? req.body.idempotencyKey.trim().slice(0, 80) : "";
+  if (idempotencyKey) {
+    const byKey = await db.prepare(`
+      SELECT id, transaction_reference, amount, payment_status, created_at FROM payments
+      WHERE school_id = ? AND student_fee_id = ? AND idempotency_key = ? LIMIT 1
+    `).get(req.user.school_id, req.params.id, idempotencyKey);
+    if (byKey) {
+      res.json({
+        ok: true,
+        duplicatePrevented: true,
+        paymentId: String(byKey.id),
+        transactionReference: String(byKey.transaction_reference),
+        amount: Number(byKey.amount),
+        status: String(byKey.payment_status),
+        message: "Existing payment attempt returned to prevent a duplicate charge."
+      });
+      return;
+    }
+  }
+  const recentPending = await db.prepare(`
+    SELECT id, transaction_reference, amount, payment_status, created_at FROM payments
+    WHERE school_id = ? AND student_fee_id = ? AND payment_method = 'card' AND payment_status = 'pending'
+      AND amount = ? AND datetime(created_at) >= datetime('now', '-30 minutes')
+    ORDER BY created_at DESC LIMIT 1
+  `).get(req.user.school_id, req.params.id, remaining);
+  if (recentPending) {
+    res.json({
+      ok: true,
+      duplicatePrevented: true,
+      paymentId: String(recentPending.id),
+      transactionReference: String(recentPending.transaction_reference),
+      amount: Number(recentPending.amount),
+      status: "pending",
+      message: "An active pending card payment already exists for this invoice. Reusing reference to prevent a duplicate charge."
+    });
+    return;
+  }
+  const payId = newId("pay");
   const ref = `ENX-PAY-${Date.now().toString().slice(-6)}-${crypto5.randomInt(100, 999)}`;
   await db.prepare(`
-    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status)
-    VALUES (?, ?, ?, ?, ?, 'NGN', 'card', 'school_fee', 'pending')
-  `).run(newId("pay"), req.user.school_id, req.params.id, ref, remaining);
+    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status, idempotency_key, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'NGN', 'card', 'school_fee', 'pending', ?, datetime('now'))
+  `).run(payId, req.user.school_id, req.params.id, ref, remaining, idempotencyKey || null);
+  await recordAudit(req.user, "payment.card_initiated", "student_fee", req.params.id, "", ref, `Amount: NGN ${remaining}`);
   res.status(201).json({
     ok: true,
+    duplicatePrevented: false,
+    paymentId: payId,
     transactionReference: ref,
     amount: remaining,
     status: "pending",
-    message: "Payment reference generated. Settlement activates once verified by the payment provider webhook."
+    message: "Payment reference generated. Settlement activates automatically once verified by the payment provider webhook."
   });
 }));
-adminAndAiRouter.post("/webhooks/payments", asyncHandler(async (req, res) => {
-  const secret = process.env.PAYMENT_WEBHOOK_SECRET || "";
-  const signature = String(req.headers["x-edunexa-signature"] || "");
-  if (secret) {
-    const computed = crypto5.createHmac("sha256", secret).update(JSON.stringify(req.body || {})).digest("hex");
-    if (signature.length !== computed.length || !crypto5.timingSafeEqual(Buffer.from(signature), Buffer.from(computed))) {
-      res.status(401).json({ error: "Invalid webhook signature." });
+adminAndAiRouter.post("/fees/invoices/:id/bank-transfer", requireAuth, requireRole("student", "parent"), asyncHandler(async (req, res) => {
+  const inv = await db.prepare("SELECT * FROM student_fees WHERE id = ? AND school_id = ?").get(req.params.id, req.user.school_id);
+  if (!inv || !await canAccessStudentFee(req.user, inv)) {
+    res.status(404).json({ error: "Invoice not found." });
+    return;
+  }
+  const remaining = Math.max(0, Number(inv.amount_due) - Number(inv.amount_paid));
+  if (remaining <= 0) {
+    res.status(400).json({ error: "Invoice is already paid." });
+    return;
+  }
+  const schema = z4.object({
+    amount: z4.number().positive().max(remaining),
+    senderBank: z4.string().trim().min(2).max(80),
+    senderReference: z4.string().trim().min(4).max(120),
+    note: z4.string().trim().max(240).optional().default("")
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: `Enter a valid transfer amount (up to \u20A6${remaining.toLocaleString("en-NG")}), bank name, and transaction reference.` });
+    return;
+  }
+  const payId = newId("pay");
+  const ref = `ENX-TRF-${Date.now().toString().slice(-6)}-${crypto5.randomInt(100, 999)}`;
+  const evidence = `Bank: ${parsed.data.senderBank} | Ref: ${parsed.data.senderReference}${parsed.data.note ? ` | ${parsed.data.note}` : ""}`;
+  await db.prepare(`
+    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status, evidence_note, provider_reference, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'NGN', 'bank_transfer', 'school_fee', 'pending', ?, ?, datetime('now'))
+  `).run(payId, req.user.school_id, req.params.id, ref, parsed.data.amount, evidence, parsed.data.senderReference);
+  await recordAudit(req.user, "payment.bank_transfer_submitted", "student_fee", req.params.id, "", ref, evidence);
+  res.status(201).json({
+    ok: true,
+    paymentId: payId,
+    transactionReference: ref,
+    status: "pending",
+    message: "Bank transfer proof recorded. Your school bursar will verify and issue a receipt once funds settle."
+  });
+}));
+adminAndAiRouter.post("/fees/payments/:id/reconcile", requireAuth, asyncHandler(async (req, res) => {
+  const pay = await db.prepare("SELECT * FROM payments WHERE id = ? AND school_id = ?").get(req.params.id, req.user.school_id);
+  if (!pay) {
+    res.status(404).json({ error: "Payment not found." });
+    return;
+  }
+  if (pay.student_fee_id) {
+    const inv = await db.prepare("SELECT * FROM student_fees WHERE id = ?").get(String(pay.student_fee_id));
+    if (!inv || !await canAccessStudentFee(req.user, inv)) {
+      res.status(403).json({ error: "You do not have permission to access this payment." });
       return;
     }
-  } else {
+  } else if (req.user.role !== "school_admin") {
+    res.status(403).json({ error: "You do not have permission to access this payment." });
+    return;
+  }
+  const webhookEvent = await db.prepare(`
+    SELECT status, attempt_count, processed_at, last_error FROM webhook_events
+    WHERE transaction_reference = ? ORDER BY created_at DESC LIMIT 1
+  `).get(String(pay.transaction_reference));
+  res.json({
+    ok: true,
+    paymentId: String(pay.id),
+    transactionReference: String(pay.transaction_reference),
+    status: String(pay.payment_status),
+    verifiedAt: pay.verified_at ? String(pay.verified_at) : null,
+    webhook: webhookEvent || null,
+    message: pay.payment_status === "successful" ? "Payment is settled and verified." : pay.payment_status === "pending" ? "Still awaiting settlement confirmation from your payment provider or school bursar." : `Payment status is ${String(pay.payment_status)}.`
+  });
+}));
+adminAndAiRouter.post("/fees/payments/:id/cancel", requireAuth, asyncHandler(async (req, res) => {
+  const pay = await db.prepare("SELECT * FROM payments WHERE id = ? AND school_id = ?").get(req.params.id, req.user.school_id);
+  if (!pay) {
+    res.status(404).json({ error: "Payment not found." });
+    return;
+  }
+  if (pay.student_fee_id) {
+    const inv = await db.prepare("SELECT * FROM student_fees WHERE id = ?").get(String(pay.student_fee_id));
+    if (!inv || !await canAccessStudentFee(req.user, inv)) {
+      res.status(403).json({ error: "You do not have permission to modify this payment." });
+      return;
+    }
+  } else if (req.user.role !== "school_admin") {
+    res.status(403).json({ error: "You do not have permission to modify this payment." });
+    return;
+  }
+  if (pay.payment_status !== "pending") {
+    res.status(400).json({ error: "Only pending payment references can be cancelled." });
+    return;
+  }
+  await db.prepare(`UPDATE payments SET payment_status = 'cancelled', updated_at = datetime('now') WHERE id = ?`).run(String(pay.id));
+  await recordAudit(req.user, "payment.cancelled", "payment", String(pay.id), "pending", "cancelled", "Cancelled by user");
+  res.json({ ok: true, message: "Pending payment reference cancelled. You can safely initiate a new checkout." });
+}));
+adminAndAiRouter.get("/fees/payments/:id/receipt", requireAuth, asyncHandler(async (req, res) => {
+  const pay = await db.prepare(`
+    SELECT p.*, s.school_name, s.email as school_email, s.phone as school_phone, s.address as school_address
+    FROM payments p JOIN schools s ON s.id = p.school_id
+    WHERE p.id = ? AND p.school_id = ?
+  `).get(req.params.id, req.user.school_id);
+  if (!pay) {
+    res.status(404).json({ error: "Receipt not found." });
+    return;
+  }
+  let feeDetails = null;
+  if (pay.student_fee_id) {
+    const inv = await db.prepare(`
+      SELECT f.*, fc.name as category_name, u.full_name as student_name, u.identifier_code
+      FROM student_fees f
+      JOIN fee_categories fc ON fc.id = f.category_id
+      JOIN users u ON u.id = f.student_id
+      WHERE f.id = ?
+    `).get(String(pay.student_fee_id));
+    if (!inv || !await canAccessStudentFee(req.user, inv)) {
+      res.status(403).json({ error: "You do not have permission to view this receipt." });
+      return;
+    }
+    feeDetails = inv;
+  } else if (req.user.role !== "school_admin") {
+    res.status(403).json({ error: "You do not have permission to view this receipt." });
+    return;
+  }
+  res.json({
+    receipt: {
+      receiptNumber: `RCP-${String(pay.transaction_reference)}`,
+      transactionReference: String(pay.transaction_reference),
+      status: String(pay.payment_status),
+      amount: Number(pay.amount),
+      currency: String(pay.currency || "NGN"),
+      paymentMethod: String(pay.payment_method),
+      evidenceNote: String(pay.evidence_note || ""),
+      verifiedAt: pay.verified_at ? String(pay.verified_at) : null,
+      createdAt: String(pay.created_at),
+      school: {
+        name: String(pay.school_name),
+        email: String(pay.school_email),
+        phone: String(pay.school_phone),
+        address: String(pay.school_address)
+      },
+      invoice: feeDetails ? {
+        invoiceNumber: String(feeDetails.invoice_number),
+        category: String(feeDetails.category_name),
+        studentName: String(feeDetails.student_name),
+        studentCode: String(feeDetails.identifier_code || ""),
+        amountDue: Number(feeDetails.amount_due),
+        amountPaid: Number(feeDetails.amount_paid),
+        balance: Math.max(0, Number(feeDetails.amount_due) - Number(feeDetails.amount_paid))
+      } : null
+    }
+  });
+}));
+async function settlePaymentRecord(pay, eventStatus) {
+  if (eventStatus === "successful" || eventStatus === "charge.success") {
+    if (pay.payment_status === "successful") return;
+    await db.prepare(`UPDATE payments SET payment_status = 'successful', verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`).run(String(pay.id));
+    if (pay.student_fee_id) {
+      const inv = await db.prepare("SELECT amount_due, amount_paid FROM student_fees WHERE id = ?").get(String(pay.student_fee_id));
+      if (inv) {
+        const paid = Math.min(inv.amount_due, inv.amount_paid + Number(pay.amount));
+        await db.prepare("UPDATE student_fees SET amount_paid = ?, status = ? WHERE id = ?").run(paid, paid >= inv.amount_due ? "paid" : "partial", String(pay.student_fee_id));
+      }
+    }
+    if (pay.subscription_id) {
+      await db.prepare(`UPDATE subscriptions SET payment_status = 'paid', subscription_status = 'active' WHERE id = ?`).run(String(pay.subscription_id));
+      await db.prepare(`UPDATE schools SET status = 'active' WHERE id = ?`).run(String(pay.school_id));
+    }
+    await recordAudit(null, "payment.webhook_settled", "payment", String(pay.id), String(pay.payment_status), "successful", `Ref ${String(pay.transaction_reference)}`, String(pay.school_id));
+  } else if (["failed", "cancelled", "refunded"].includes(eventStatus)) {
+    await db.prepare(`UPDATE payments SET payment_status = ?, updated_at = datetime('now') WHERE id = ?`).run(eventStatus, String(pay.id));
+    await recordAudit(null, `payment.webhook_${eventStatus}`, "payment", String(pay.id), String(pay.payment_status), eventStatus, `Ref ${String(pay.transaction_reference)}`, String(pay.school_id));
+  }
+}
+adminAndAiRouter.post("/webhooks/payments", asyncHandler(async (req, res) => {
+  const secret = process.env.PAYMENT_WEBHOOK_SECRET || "";
+  if (!secret) {
     res.status(503).json({ error: "Payment webhook secret is not configured." });
     return;
   }
-  const ref = String(req.body?.reference || "");
-  const eventStatus = String(req.body?.status || "");
-  if (!ref || eventStatus !== "successful") {
-    res.status(400).json({ error: "Ignored non-successful webhook event." });
+  const edunexaSig = String(req.headers["x-edunexa-signature"] || "");
+  const paystackSig = String(req.headers["x-paystack-signature"] || "");
+  const payloadStr = JSON.stringify(req.body || {});
+  const expectedSha256 = crypto5.createHmac("sha256", secret).update(payloadStr).digest("hex");
+  const expectedSha512 = crypto5.createHmac("sha512", secret).update(payloadStr).digest("hex");
+  const valid256 = edunexaSig.length === expectedSha256.length && crypto5.timingSafeEqual(Buffer.from(edunexaSig), Buffer.from(expectedSha256));
+  const valid512 = paystackSig.length === expectedSha512.length && crypto5.timingSafeEqual(Buffer.from(paystackSig), Buffer.from(expectedSha512));
+  if (!valid256 && !valid512) {
+    res.status(401).json({ error: "Invalid webhook signature." });
     return;
   }
-  const pay = await db.prepare("SELECT * FROM payments WHERE transaction_reference = ?").get(ref);
-  if (!pay) {
-    res.status(404).json({ error: "Transaction not found." });
+  const ref = String(req.body?.reference || req.body?.data?.reference || "").trim();
+  const eventStatus = String(req.body?.status || req.body?.event || req.body?.data?.status || "").toLowerCase().trim();
+  const eventId = String(req.body?.eventId || req.body?.id || `${ref}:${eventStatus}`).slice(0, 120);
+  if (!ref) {
+    res.status(400).json({ error: "Missing transaction reference." });
     return;
   }
-  if (pay.payment_status === "successful") {
+  const existingEvt = await db.prepare("SELECT id, status, attempt_count FROM webhook_events WHERE provider_event_id = ?").get(eventId);
+  if (existingEvt && existingEvt.status === "processed") {
+    await db.prepare("UPDATE webhook_events SET attempt_count = attempt_count + 1 WHERE id = ?").run(existingEvt.id);
     res.json({ ok: true, idempotent: true });
     return;
   }
-  await db.prepare(`UPDATE payments SET payment_status = 'successful', verified_at = datetime('now') WHERE id = ?`).run(String(pay.id));
-  if (pay.student_fee_id) {
-    const inv = await db.prepare("SELECT amount_due, amount_paid FROM student_fees WHERE id = ?").get(String(pay.student_fee_id));
-    const paid = Math.min(inv.amount_due, inv.amount_paid + Number(pay.amount));
-    await db.prepare("UPDATE student_fees SET amount_paid = ?, status = ? WHERE id = ?").run(paid, paid >= inv.amount_due ? "paid" : "partial", String(pay.student_fee_id));
+  const evtDbId = existingEvt ? existingEvt.id : newId("whk");
+  if (existingEvt) {
+    await db.prepare("UPDATE webhook_events SET attempt_count = attempt_count + 1, payload_json = ? WHERE id = ?").run(payloadStr.slice(0, 4e3), evtDbId);
+  } else {
+    await db.prepare(`
+      INSERT INTO webhook_events (id, provider_event_id, transaction_reference, event_type, status, attempt_count, payload_json)
+      VALUES (?, ?, ?, ?, 'received', 1, ?)
+    `).run(evtDbId, eventId, ref, eventStatus || "payment.update", payloadStr.slice(0, 4e3));
   }
-  if (pay.subscription_id) {
-    await db.prepare(`UPDATE subscriptions SET payment_status = 'paid', subscription_status = 'active' WHERE id = ?`).run(String(pay.subscription_id));
-    await db.prepare(`UPDATE schools SET status = 'active' WHERE id = ?`).run(String(pay.school_id));
+  const pay = await db.prepare("SELECT * FROM payments WHERE transaction_reference = ?").get(ref);
+  if (!pay) {
+    await db.prepare(`UPDATE webhook_events SET status = 'failed', last_error = 'Transaction not found' WHERE id = ?`).run(evtDbId);
+    res.status(404).json({ error: "Transaction not found." });
+    return;
   }
-  res.json({ ok: true, verified: true });
+  await settlePaymentRecord(pay, eventStatus);
+  await db.prepare(`UPDATE webhook_events SET status = 'processed', last_error = '', processed_at = datetime('now') WHERE id = ?`).run(evtDbId);
+  res.json({ ok: true, verified: true, eventId });
 }));
 adminAndAiRouter.get("/school-admin/overview", requireAuth, requireRole("school_admin"), asyncHandler(async (req, res) => {
   const sid = req.user.school_id;
@@ -4515,7 +5281,7 @@ adminAndAiRouter.post("/school-admin/users", requireAuth, requireRole("school_ad
     departmentName: z4.string().trim().max(100).optional().default(""),
     classId: z4.string().optional().nullable(),
     designation: z4.string().trim().max(100).optional().default(""),
-    tempPassword: z4.string().min(8).optional().default("EduNexaTemp2026!")
+    tempPassword: z4.string().min(10).optional()
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -4523,6 +5289,13 @@ adminAndAiRouter.post("/school-admin/users", requireAuth, requireRole("school_ad
     return;
   }
   const d = parsed.data;
+  const generatedTemp = !d.tempPassword;
+  const initialPassword = d.tempPassword || `${crypto5.randomBytes(6).toString("base64url")}!A1`;
+  const pwCheck = validatePasswordPolicy(initialPassword);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
+    return;
+  }
   if (await db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(d.email)) {
     res.status(409).json({ error: "A user with this email already exists." });
     return;
@@ -4532,9 +5305,14 @@ adminAndAiRouter.post("/school-admin/users", requireAuth, requireRole("school_ad
   await db.prepare(`
     INSERT INTO users (id, school_id, full_name, email, password_hash, phone, role, identifier_code, department_name, class_id, designation, account_status)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-  `).run(id, req.user.school_id, d.fullName, d.email.toLowerCase(), hashPassword(d.tempPassword), d.phone, d.role, code, d.departmentName, d.classId || null, d.designation);
+  `).run(id, req.user.school_id, d.fullName, d.email.toLowerCase(), hashPassword(initialPassword), d.phone, d.role, code, d.departmentName, d.classId || null, d.designation);
   await recordAudit(req.user, "user.created", "user", id, "", `${d.fullName} (${d.role})`, "Created by School Admin");
-  res.status(201).json({ ok: true, id, identifierCode: code });
+  res.status(201).json({
+    ok: true,
+    id,
+    identifierCode: code,
+    ...generatedTemp ? { oneTimePassword: initialPassword } : {}
+  });
 }));
 adminAndAiRouter.patch("/school-admin/users/:id/status", requireAuth, requireRole("school_admin"), asyncHandler(async (req, res) => {
   const status = String(req.body?.status || "");
@@ -4924,6 +5702,30 @@ adminAndAiRouter.post("/global-admin/payments/:id/action", requireAuth, requireR
     return;
   }
   res.json({ ok: true });
+}));
+adminAndAiRouter.get("/global-admin/webhooks", requireAuth, requireRole("global_admin"), asyncHandler(async (_req, res) => {
+  const events = await db.prepare(`
+    SELECT id, provider_event_id, transaction_reference, event_type, status, attempt_count, last_error, processed_at, created_at
+    FROM webhook_events ORDER BY created_at DESC LIMIT 100
+  `).all();
+  res.json({ events });
+}));
+adminAndAiRouter.post("/global-admin/webhooks/:id/retry", requireAuth, requireRole("global_admin"), asyncHandler(async (req, res) => {
+  const evt = await db.prepare("SELECT * FROM webhook_events WHERE id = ?").get(req.params.id);
+  if (!evt) {
+    res.status(404).json({ error: "Webhook event not found." });
+    return;
+  }
+  const pay = await db.prepare("SELECT * FROM payments WHERE transaction_reference = ?").get(String(evt.transaction_reference));
+  if (!pay) {
+    await db.prepare(`UPDATE webhook_events SET attempt_count = attempt_count + 1, status = 'failed', last_error = 'Transaction not found' WHERE id = ?`).run(String(evt.id));
+    res.status(404).json({ error: "Linked payment transaction not found." });
+    return;
+  }
+  await settlePaymentRecord(pay, String(evt.event_type || "successful"));
+  await db.prepare(`UPDATE webhook_events SET attempt_count = attempt_count + 1, status = 'processed', last_error = '', processed_at = datetime('now') WHERE id = ?`).run(String(evt.id));
+  await recordAudit(req.user, "webhook.retried", "webhook_event", String(evt.id), String(evt.status), "processed", "Manual Global Admin retry", String(pay.school_id));
+  res.json({ ok: true, message: "Webhook event reprocessed successfully." });
 }));
 adminAndAiRouter.get("/global-admin/promotions", requireAuth, requireRole("global_admin"), asyncHandler(async (_req, res) => {
   res.json({ promotions: await db.prepare("SELECT * FROM promotions ORDER BY created_at DESC").all() });

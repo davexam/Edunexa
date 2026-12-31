@@ -4,23 +4,84 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>EduNexa — Smarter Learning & School Management</title>
+    <link rel="canonical" href="https://www.edunexa.dev/" />
+    <link rel="manifest" href="/site.webmanifest" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <meta name="theme-color" content="#2563EB" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('edunexa_theme');
+          if (saved === 'dark') {
+            document.documentElement.classList.add('dark');
+            document.documentElement.style.colorScheme = 'dark';
+            var m = document.querySelector('meta[name="theme-color"]');
+            if (m) m.setAttribute('content', '#0f172a');
+          }
+        } catch (e) {}
+      })();
+    </script>
     <meta
       name="description"
       content="Multi-tenant video course hosting, live classrooms, online examinations, digital report cards, and school management platform."
     />
+    <meta property="og:site_name" content="EduNexa" />
+    <meta property="og:url" content="https://www.edunexa.dev/" />
     <meta property="og:title" content="EduNexa — Smarter Learning & School Management" />
     <meta
       property="og:description"
       content="One platform bringing learning, teaching, live classrooms, assessments, and school administration together."
     />
+    <meta property="og:image" content="https://www.edunexa.dev/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="EduNexa — Smarter Learning & School Management" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="EduNexa — Smarter Learning & School Management" />
+    <meta
+      name="twitter:description"
+      content="One platform bringing learning, teaching, live classrooms, assessments, and school administration together."
+    />
+    <meta name="twitter:image" content="https://www.edunexa.dev/og-image.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "Organization",
+            "@id": "https://www.edunexa.dev/#organization",
+            "name": "EduNexa",
+            "url": "https://www.edunexa.dev/",
+            "logo": {
+              "@type": "ImageObject",
+              "url": "https://www.edunexa.dev/icon-512.png",
+              "width": 512,
+              "height": 512
+            },
+            "email": "support@edunexa.dev"
+          },
+          {
+            "@type": "WebApplication",
+            "@id": "https://www.edunexa.dev/#webapp",
+            "name": "EduNexa",
+            "url": "https://www.edunexa.dev/",
+            "applicationCategory": "EducationalApplication",
+            "operatingSystem": "Web",
+            "description": "Multi-tenant video course hosting, live classrooms, online examinations, digital report cards, and school management platform.",
+            "publisher": {
+              "@id": "https://www.edunexa.dev/#organization"
+            },
+            "image": "https://www.edunexa.dev/og-image.png"
+          }
+        ]
+      }
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

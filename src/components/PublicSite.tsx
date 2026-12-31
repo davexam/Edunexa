@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { BrandLogo, Modal } from './ui';
 import { api, formatCurrency } from '../lib/api';
+import { ThemeToggle } from '../lib/theme';
 import type { PlanItem } from '../types';
 
 type PublicPage = 'home' | 'about' | 'features' | 'solutions' | 'pricing' | 'contact' | 'register' | 'legal';
@@ -67,7 +68,8 @@ const FAQS = [
   { q: 'Does EduNexa support live classes?', a: 'Yes. Teachers can schedule live sessions using the school timezone (default Africa/Lagos), moderate microphones and cameras, share screens, record lessons, and track connection-based attendance.' },
   { q: 'How do subscriptions work?', a: 'Schools subscribe once on behalf of their registered students, with teachers included at no extra cost. Choose Basic (₦500/mo or ₦1,500/term), Standard (₦1,000/mo or ₦3,000/term), Pro (₦5,000/mo or ₦15,000/term), or Premium (₦10,000/mo or ₦30,000/term) per student. Pay monthly or quarterly to align with Nigerian three-month academic terms.' },
   { q: 'Can institutions manage multiple classes?', a: 'Yes. School administrators can create departments, academic sessions, terms, multiple classes, timetables with conflict detection, and course enrollments.' },
-  { q: 'How can I contact support?', a: 'Use the Contact Us form for general, sales, or technical enquiries, or submit tracked support tickets directly from inside the School Administrator Dashboard.' },
+  { q: 'How can I contact support?', a: 'Use the Contact Us form for general, sales, or technical enquiries, email support@edunexa.dev, or submit tracked support tickets directly from inside the School Administrator Dashboard.' },
+  { q: 'Why does EduNexa use edunexa.dev instead of a .edu domain?', a: 'EduNexa operates on https://www.edunexa.dev/. Restricted domains such as .edu (US-accredited higher education) and .edu.ng (NiRA-verified Nigerian institutions) require separate eligibility review and registrar approval rather than a quick DNS change. Accredited institutions that already own an approved .edu or .edu.ng domain can still connect it after onboarding.' },
 ];
 
 const DASHBOARD_PREVIEWS = [
@@ -132,7 +134,7 @@ export function PublicSite({
   onOpenLogin,
   onShowToast,
 }: {
-  onOpenLogin: (mode?: 'login' | 'register') => void;
+  onOpenLogin: (mode?: 'login' | 'register', portalMode?: 'standard' | 'global_admin') => void;
   onShowToast: (type: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [page, setPage] = useState<PublicPage>('home');
@@ -249,8 +251,8 @@ export function PublicSite({
     <div className="min-h-screen bg-white text-slate-900 flex flex-col">
       {/* 1. HEADER & NAVIGATION BAR */}
       <header className="sticky top-0 z-40 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-6 px-4 sm:px-6 lg:px-8 h-16">
-          <BrandLogo className="h-9" onClick={() => navigate('home')} />
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 sm:gap-6 px-4 sm:px-6 lg:px-8 min-h-[72px] py-2">
+          <BrandLogo className="h-9 sm:h-10 max-w-[180px] sm:max-w-none" onClick={() => navigate('home')} />
 
           <nav className="hidden lg:flex items-center gap-7 text-sm font-medium text-slate-600">
             {navItems.map((item) => (
@@ -268,6 +270,7 @@ export function PublicSite({
           </nav>
 
           <div className="hidden lg:flex items-center gap-3 shrink-0">
+            <ThemeToggle />
             <button
               type="button"
               onClick={() => onOpenLogin('login')}
@@ -284,14 +287,17 @@ export function PublicSite({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setMobileMenu(true)}
-            className="lg:hidden rounded-lg p-2 text-slate-700 hover:bg-slate-100"
-            aria-label="Open mobile menu"
-          >
-            <Menu className="h-5 w-5" />
-          </button>
+          <div className="flex lg:hidden items-center gap-2">
+            <ThemeToggle />
+            <button
+              type="button"
+              onClick={() => setMobileMenu(true)}
+              className="rounded-lg p-2 text-slate-700 hover:bg-slate-100"
+              aria-label="Open mobile menu"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+          </div>
         </div>
       </header>
 
@@ -301,7 +307,7 @@ export function PublicSite({
           <div className="fixed inset-0 bg-slate-900/40" onClick={() => setMobileMenu(false)} />
           <aside className="relative ml-auto w-72 max-w-[85vw] bg-white h-full shadow-xl flex flex-col p-6">
             <div className="flex items-center justify-between pb-4 border-b border-slate-200">
-              <BrandLogo className="h-8" onClick={() => navigate('home')} />
+              <BrandLogo className="h-9 max-w-[175px]" onClick={() => navigate('home')} />
               <button type="button" onClick={() => setMobileMenu(false)} className="p-1.5 rounded-lg text-slate-600 hover:bg-slate-100" aria-label="Close menu">
                 <X className="h-5 w-5" />
               </button>
@@ -319,6 +325,7 @@ export function PublicSite({
               ))}
             </nav>
             <div className="mt-auto flex flex-col gap-2.5 pt-6 border-t border-slate-200">
+              <ThemeToggle showLabel />
               <button type="button" onClick={() => { setMobileMenu(false); onOpenLogin('login'); }} className="w-full rounded-lg border border-blue-600 py-2.5 text-sm font-semibold text-blue-600">
                 Login
               </button>
@@ -339,7 +346,7 @@ export function PublicSite({
               <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-16 lg:py-24">
                 <div className="grid lg:grid-cols-12 gap-12 items-center">
                   <div className="lg:col-span-6">
-                    <h1 className="text-4xl sm:text-5xl font-bold tracking-tight text-slate-900 leading-[1.12]">
+                    <h1 className="text-4xl sm:text-5xl font-bold tracking-tight text-slate-900 leading-[1.18] pb-0.5">
                       One Platform. Smarter Learning. Better School Management.
                     </h1>
                     <p className="mt-5 text-base sm:text-lg text-slate-600 leading-relaxed max-w-xl">
@@ -921,7 +928,7 @@ export function PublicSite({
                 <div className="mt-8 space-y-4 text-sm text-slate-700">
                   <div>
                     <p className="text-xs font-semibold text-slate-500">Support Email</p>
-                    <p className="font-medium">support@edunexa.edu</p>
+                    <p className="font-medium">support@edunexa.dev</p>
                   </div>
                   <div>
                     <p className="text-xs font-semibold text-slate-500">Phone</p>
@@ -1042,7 +1049,7 @@ export function PublicSite({
                       </div>
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1">Administrator Password *</label>
-                        <input required minLength={8} type="password" value={regForm.adminPassword} onChange={(e) => setRegForm({ ...regForm, adminPassword: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                        <input required minLength={10} type="password" value={regForm.adminPassword} onChange={(e) => setRegForm({ ...regForm, adminPassword: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="10+ chars, upper, lower, number, symbol" />
                       </div>
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1">Timezone</label>
@@ -1147,8 +1154,8 @@ export function PublicSite({
         <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-14">
           <div className="grid grid-cols-2 md:grid-cols-5 gap-8">
             <div className="col-span-2 md:col-span-1">
-              <div className="inline-block rounded-lg bg-white px-2.5 py-1.5">
-                <BrandLogo className="h-7" onClick={() => navigate('home')} />
+              <div className="brand-logo-card inline-block rounded-lg bg-white px-3 py-2">
+                <BrandLogo className="h-8" onClick={() => navigate('home')} />
               </div>
               <p className="mt-3 text-xs text-slate-400 leading-relaxed">Integrated video learning, live classroom, assessment, and school management platform.</p>
               <form onSubmit={handleNewsletter} className="mt-4 flex gap-1.5">
@@ -1197,8 +1204,18 @@ export function PublicSite({
             </div>
           </div>
           <div className="mt-12 pt-6 border-t border-slate-800 flex flex-col sm:flex-row justify-between items-center gap-3 text-xs text-slate-400">
-            <p>© {new Date().getFullYear()} EduNexa. All rights reserved.</p>
-            <p>Learn · Grow · Succeed</p>
+            <p>© {new Date().getFullYear()} EduNexa (edunexa.dev). All rights reserved.</p>
+            <div className="flex items-center gap-4">
+              <button
+                type="button"
+                onClick={() => onOpenLogin('login', 'global_admin')}
+                className="text-slate-400 hover:text-white transition-colors"
+              >
+                Platform Administration
+              </button>
+              <span aria-hidden="true">·</span>
+              <p>Learn · Grow · Succeed</p>
+            </div>
           </div>
         </div>
       </footer>

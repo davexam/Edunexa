@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { db, hashPassword, isRemoteDb, newId } from '../db.ts';
-import { asyncHandler, rateLimit, recordAudit, requireAuth, requireRole } from '../auth.ts';
+import { asyncHandler, rateLimit, recordAudit, requireAuth, requireRole, validatePasswordPolicy } from '../auth.ts';
 import { buildAuthorizedContext, getOrCheckQuota, runCentralAi } from '../ai.ts';
 
 export const adminAndAiRouter = Router();
@@ -110,6 +110,12 @@ adminAndAiRouter.post('/fees/invoices', requireAuth, requireRole('school_admin')
     res.status(404).json({ error: 'Fee category not found.' });
     return;
   }
+  // Enforce tenant isolation: student must belong to the same institution
+  const targetStudent = (await db.prepare(`SELECT id FROM users WHERE id = ? AND school_id = ? AND role = 'student'`).get(parsed.data.studentId, req.user!.school_id)) as { id: string } | undefined;
+  if (!targetStudent) {
+    res.status(404).json({ error: 'Student not found in your institution.' });
+    return;
+  }
   const id = newId('sf');
   const invNum = `INV-${Date.now().toString().slice(-6)}-${crypto.randomInt(10, 99)}`;
   await db.prepare(`
@@ -118,6 +124,17 @@ adminAndAiRouter.post('/fees/invoices', requireAuth, requireRole('school_admin')
   `).run(id, req.user!.school_id, parsed.data.studentId, parsed.data.categoryId, invNum, cat.amount, cat.due_date);
   res.status(201).json({ ok: true, id, invoiceNumber: invNum });
 }));
+
+async function canAccessStudentFee(user: { id: string; role: string; school_id: string | null }, invoice: Record<string, unknown>): Promise<boolean> {
+  if (invoice.school_id !== user.school_id) return false;
+  if (user.role === 'school_admin') return true;
+  if (user.role === 'student') return String(invoice.student_id) === user.id;
+  if (user.role === 'parent') {
+    const link = await db.prepare(`SELECT id FROM parent_student_links WHERE parent_id = ? AND student_id = ? AND school_id = ?`).get(user.id, String(invoice.student_id), user.school_id);
+    return Boolean(link);
+  }
+  return false;
+}
 
 adminAndAiRouter.post('/fees/invoices/:id/manual-payment', requireAuth, requireRole('school_admin'), asyncHandler(async (req, res) => {
   const inv = (await db.prepare('SELECT * FROM student_fees WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id)) as Record<string, unknown> | undefined;
@@ -135,22 +152,23 @@ adminAndAiRouter.post('/fees/invoices/:id/manual-payment', requireAuth, requireR
     res.status(400).json({ error: 'Enter a valid amount and supporting evidence note.' });
     return;
   }
-  const ref = `ENX-MAN-${Date.now().toString().slice(-8)}`;
+  const ref = `ENX-MAN-${Date.now().toString().slice(-8)}-${crypto.randomInt(10, 99)}`;
   const newPaid = Math.min(Number(inv.amount_due), Number(inv.amount_paid) + parsed.data.amount);
   const newStatus = newPaid >= Number(inv.amount_due) ? 'paid' : 'partial';
 
+  const payId = newId('pay');
   await db.prepare(`
-    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status, evidence_note, verified_at)
-    VALUES (?, ?, ?, ?, ?, 'NGN', ?, 'school_fee', 'successful', ?, datetime('now'))
-  `).run(newId('pay'), req.user!.school_id, req.params.id, ref, parsed.data.amount, parsed.data.paymentMethod, parsed.data.evidenceNote);
+    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status, evidence_note, verified_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'NGN', ?, 'school_fee', 'successful', ?, datetime('now'), datetime('now'))
+  `).run(payId, req.user!.school_id, req.params.id, ref, parsed.data.amount, parsed.data.paymentMethod, parsed.data.evidenceNote);
   await db.prepare('UPDATE student_fees SET amount_paid = ?, status = ? WHERE id = ?').run(newPaid, newStatus, req.params.id);
   await recordAudit(req.user!, 'payment.manual_recorded', 'student_fee', req.params.id, String(inv.amount_paid), String(newPaid), parsed.data.evidenceNote);
-  res.json({ ok: true, reference: ref, status: newStatus });
+  res.json({ ok: true, id: payId, reference: ref, status: newStatus });
 }));
 
 adminAndAiRouter.post('/fees/invoices/:id/initiate', requireAuth, requireRole('student', 'parent'), asyncHandler(async (req, res) => {
   const inv = (await db.prepare('SELECT * FROM student_fees WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id)) as Record<string, unknown> | undefined;
-  if (!inv) {
+  if (!inv || !(await canAccessStudentFee(req.user!, inv))) {
     res.status(404).json({ error: 'Invoice not found.' });
     return;
   }
@@ -159,60 +177,313 @@ adminAndAiRouter.post('/fees/invoices/:id/initiate', requireAuth, requireRole('s
     res.status(400).json({ error: 'Invoice is already paid.' });
     return;
   }
+
+  const idempotencyKey = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim().slice(0, 80) : '';
+  if (idempotencyKey) {
+    const byKey = (await db.prepare(`
+      SELECT id, transaction_reference, amount, payment_status, created_at FROM payments
+      WHERE school_id = ? AND student_fee_id = ? AND idempotency_key = ? LIMIT 1
+    `).get(req.user!.school_id, req.params.id, idempotencyKey)) as Record<string, unknown> | undefined;
+    if (byKey) {
+      res.json({
+        ok: true,
+        duplicatePrevented: true,
+        paymentId: String(byKey.id),
+        transactionReference: String(byKey.transaction_reference),
+        amount: Number(byKey.amount),
+        status: String(byKey.payment_status),
+        message: 'Existing payment attempt returned to prevent a duplicate charge.',
+      });
+      return;
+    }
+  }
+
+  // Duplicate-charge guard: reuse an active pending card transaction created within the last 30 minutes
+  const recentPending = (await db.prepare(`
+    SELECT id, transaction_reference, amount, payment_status, created_at FROM payments
+    WHERE school_id = ? AND student_fee_id = ? AND payment_method = 'card' AND payment_status = 'pending'
+      AND amount = ? AND datetime(created_at) >= datetime('now', '-30 minutes')
+    ORDER BY created_at DESC LIMIT 1
+  `).get(req.user!.school_id, req.params.id, remaining)) as Record<string, unknown> | undefined;
+
+  if (recentPending) {
+    res.json({
+      ok: true,
+      duplicatePrevented: true,
+      paymentId: String(recentPending.id),
+      transactionReference: String(recentPending.transaction_reference),
+      amount: Number(recentPending.amount),
+      status: 'pending',
+      message: 'An active pending card payment already exists for this invoice. Reusing reference to prevent a duplicate charge.',
+    });
+    return;
+  }
+
+  const payId = newId('pay');
   const ref = `ENX-PAY-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
   await db.prepare(`
-    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status)
-    VALUES (?, ?, ?, ?, ?, 'NGN', 'card', 'school_fee', 'pending')
-  `).run(newId('pay'), req.user!.school_id, req.params.id, ref, remaining);
+    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status, idempotency_key, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'NGN', 'card', 'school_fee', 'pending', ?, datetime('now'))
+  `).run(payId, req.user!.school_id, req.params.id, ref, remaining, idempotencyKey || null);
+  await recordAudit(req.user!, 'payment.card_initiated', 'student_fee', req.params.id, '', ref, `Amount: NGN ${remaining}`);
   res.status(201).json({
     ok: true,
+    duplicatePrevented: false,
+    paymentId: payId,
     transactionReference: ref,
     amount: remaining,
     status: 'pending',
-    message: 'Payment reference generated. Settlement activates once verified by the payment provider webhook.',
+    message: 'Payment reference generated. Settlement activates automatically once verified by the payment provider webhook.',
   });
 }));
 
-// Server-verified HMAC payment webhook (never trusts browser redirect)
-adminAndAiRouter.post('/webhooks/payments', asyncHandler(async (req, res) => {
-  const secret = process.env.PAYMENT_WEBHOOK_SECRET || '';
-  const signature = String(req.headers['x-edunexa-signature'] || '');
-  if (secret) {
-    const computed = crypto.createHmac('sha256', secret).update(JSON.stringify(req.body || {})).digest('hex');
-    if (signature.length !== computed.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(computed))) {
-      res.status(401).json({ error: 'Invalid webhook signature.' });
+// Submit bank transfer reference for admin verification (no automatic balance mutation)
+adminAndAiRouter.post('/fees/invoices/:id/bank-transfer', requireAuth, requireRole('student', 'parent'), asyncHandler(async (req, res) => {
+  const inv = (await db.prepare('SELECT * FROM student_fees WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id)) as Record<string, unknown> | undefined;
+  if (!inv || !(await canAccessStudentFee(req.user!, inv))) {
+    res.status(404).json({ error: 'Invoice not found.' });
+    return;
+  }
+  const remaining = Math.max(0, Number(inv.amount_due) - Number(inv.amount_paid));
+  if (remaining <= 0) {
+    res.status(400).json({ error: 'Invoice is already paid.' });
+    return;
+  }
+  const schema = z.object({
+    amount: z.number().positive().max(remaining),
+    senderBank: z.string().trim().min(2).max(80),
+    senderReference: z.string().trim().min(4).max(120),
+    note: z.string().trim().max(240).optional().default(''),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: `Enter a valid transfer amount (up to ₦${remaining.toLocaleString('en-NG')}), bank name, and transaction reference.` });
+    return;
+  }
+  const payId = newId('pay');
+  const ref = `ENX-TRF-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 999)}`;
+  const evidence = `Bank: ${parsed.data.senderBank} | Ref: ${parsed.data.senderReference}${parsed.data.note ? ` | ${parsed.data.note}` : ''}`;
+  await db.prepare(`
+    INSERT INTO payments (id, school_id, student_fee_id, transaction_reference, amount, currency, payment_method, payment_type, payment_status, evidence_note, provider_reference, updated_at)
+    VALUES (?, ?, ?, ?, ?, 'NGN', 'bank_transfer', 'school_fee', 'pending', ?, ?, datetime('now'))
+  `).run(payId, req.user!.school_id, req.params.id, ref, parsed.data.amount, evidence, parsed.data.senderReference);
+  await recordAudit(req.user!, 'payment.bank_transfer_submitted', 'student_fee', req.params.id, '', ref, evidence);
+  res.status(201).json({
+    ok: true,
+    paymentId: payId,
+    transactionReference: ref,
+    status: 'pending',
+    message: 'Bank transfer proof recorded. Your school bursar will verify and issue a receipt once funds settle.',
+  });
+}));
+
+// Check / reconcile pending payment status
+adminAndAiRouter.post('/fees/payments/:id/reconcile', requireAuth, asyncHandler(async (req, res) => {
+  const pay = (await db.prepare('SELECT * FROM payments WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id)) as Record<string, unknown> | undefined;
+  if (!pay) {
+    res.status(404).json({ error: 'Payment not found.' });
+    return;
+  }
+  if (pay.student_fee_id) {
+    const inv = (await db.prepare('SELECT * FROM student_fees WHERE id = ?').get(String(pay.student_fee_id))) as Record<string, unknown> | undefined;
+    if (!inv || !(await canAccessStudentFee(req.user!, inv))) {
+      res.status(403).json({ error: 'You do not have permission to access this payment.' });
       return;
     }
-  } else {
+  } else if (req.user!.role !== 'school_admin') {
+    res.status(403).json({ error: 'You do not have permission to access this payment.' });
+    return;
+  }
+
+  const webhookEvent = (await db.prepare(`
+    SELECT status, attempt_count, processed_at, last_error FROM webhook_events
+    WHERE transaction_reference = ? ORDER BY created_at DESC LIMIT 1
+  `).get(String(pay.transaction_reference))) as Record<string, unknown> | undefined;
+
+  res.json({
+    ok: true,
+    paymentId: String(pay.id),
+    transactionReference: String(pay.transaction_reference),
+    status: String(pay.payment_status),
+    verifiedAt: pay.verified_at ? String(pay.verified_at) : null,
+    webhook: webhookEvent || null,
+    message:
+      pay.payment_status === 'successful'
+        ? 'Payment is settled and verified.'
+        : pay.payment_status === 'pending'
+        ? 'Still awaiting settlement confirmation from your payment provider or school bursar.'
+        : `Payment status is ${String(pay.payment_status)}.`,
+  });
+}));
+
+// Cancel a stale pending payment (does not alter settled/successful transactions)
+adminAndAiRouter.post('/fees/payments/:id/cancel', requireAuth, asyncHandler(async (req, res) => {
+  const pay = (await db.prepare('SELECT * FROM payments WHERE id = ? AND school_id = ?').get(req.params.id, req.user!.school_id)) as Record<string, unknown> | undefined;
+  if (!pay) {
+    res.status(404).json({ error: 'Payment not found.' });
+    return;
+  }
+  if (pay.student_fee_id) {
+    const inv = (await db.prepare('SELECT * FROM student_fees WHERE id = ?').get(String(pay.student_fee_id))) as Record<string, unknown> | undefined;
+    if (!inv || !(await canAccessStudentFee(req.user!, inv))) {
+      res.status(403).json({ error: 'You do not have permission to modify this payment.' });
+      return;
+    }
+  } else if (req.user!.role !== 'school_admin') {
+    res.status(403).json({ error: 'You do not have permission to modify this payment.' });
+    return;
+  }
+  if (pay.payment_status !== 'pending') {
+    res.status(400).json({ error: 'Only pending payment references can be cancelled.' });
+    return;
+  }
+  await db.prepare(`UPDATE payments SET payment_status = 'cancelled', updated_at = datetime('now') WHERE id = ?`).run(String(pay.id));
+  await recordAudit(req.user!, 'payment.cancelled', 'payment', String(pay.id), 'pending', 'cancelled', 'Cancelled by user');
+  res.json({ ok: true, message: 'Pending payment reference cancelled. You can safely initiate a new checkout.' });
+}));
+
+// Verified Receipt payload (strictly tenant + student/linked-parent scoped)
+adminAndAiRouter.get('/fees/payments/:id/receipt', requireAuth, asyncHandler(async (req, res) => {
+  const pay = (await db.prepare(`
+    SELECT p.*, s.school_name, s.email as school_email, s.phone as school_phone, s.address as school_address
+    FROM payments p JOIN schools s ON s.id = p.school_id
+    WHERE p.id = ? AND p.school_id = ?
+  `).get(req.params.id, req.user!.school_id)) as Record<string, unknown> | undefined;
+  if (!pay) {
+    res.status(404).json({ error: 'Receipt not found.' });
+    return;
+  }
+  let feeDetails: Record<string, unknown> | null = null;
+  if (pay.student_fee_id) {
+    const inv = (await db.prepare(`
+      SELECT f.*, fc.name as category_name, u.full_name as student_name, u.identifier_code
+      FROM student_fees f
+      JOIN fee_categories fc ON fc.id = f.category_id
+      JOIN users u ON u.id = f.student_id
+      WHERE f.id = ?
+    `).get(String(pay.student_fee_id))) as Record<string, unknown> | undefined;
+    if (!inv || !(await canAccessStudentFee(req.user!, inv))) {
+      res.status(403).json({ error: 'You do not have permission to view this receipt.' });
+      return;
+    }
+    feeDetails = inv;
+  } else if (req.user!.role !== 'school_admin') {
+    res.status(403).json({ error: 'You do not have permission to view this receipt.' });
+    return;
+  }
+  res.json({
+    receipt: {
+      receiptNumber: `RCP-${String(pay.transaction_reference)}`,
+      transactionReference: String(pay.transaction_reference),
+      status: String(pay.payment_status),
+      amount: Number(pay.amount),
+      currency: String(pay.currency || 'NGN'),
+      paymentMethod: String(pay.payment_method),
+      evidenceNote: String(pay.evidence_note || ''),
+      verifiedAt: pay.verified_at ? String(pay.verified_at) : null,
+      createdAt: String(pay.created_at),
+      school: {
+        name: String(pay.school_name),
+        email: String(pay.school_email),
+        phone: String(pay.school_phone),
+        address: String(pay.school_address),
+      },
+      invoice: feeDetails
+        ? {
+            invoiceNumber: String(feeDetails.invoice_number),
+            category: String(feeDetails.category_name),
+            studentName: String(feeDetails.student_name),
+            studentCode: String(feeDetails.identifier_code || ''),
+            amountDue: Number(feeDetails.amount_due),
+            amountPaid: Number(feeDetails.amount_paid),
+            balance: Math.max(0, Number(feeDetails.amount_due) - Number(feeDetails.amount_paid)),
+          }
+        : null,
+    },
+  });
+}));
+
+async function settlePaymentRecord(pay: Record<string, unknown>, eventStatus: string): Promise<void> {
+  if (eventStatus === 'successful' || eventStatus === 'charge.success') {
+    if (pay.payment_status === 'successful') return;
+    await db.prepare(`UPDATE payments SET payment_status = 'successful', verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`).run(String(pay.id));
+    if (pay.student_fee_id) {
+      const inv = (await db.prepare('SELECT amount_due, amount_paid FROM student_fees WHERE id = ?').get(String(pay.student_fee_id))) as { amount_due: number; amount_paid: number } | undefined;
+      if (inv) {
+        const paid = Math.min(inv.amount_due, inv.amount_paid + Number(pay.amount));
+        await db.prepare('UPDATE student_fees SET amount_paid = ?, status = ? WHERE id = ?').run(paid, paid >= inv.amount_due ? 'paid' : 'partial', String(pay.student_fee_id));
+      }
+    }
+    if (pay.subscription_id) {
+      await db.prepare(`UPDATE subscriptions SET payment_status = 'paid', subscription_status = 'active' WHERE id = ?`).run(String(pay.subscription_id));
+      await db.prepare(`UPDATE schools SET status = 'active' WHERE id = ?`).run(String(pay.school_id));
+    }
+    await recordAudit(null, 'payment.webhook_settled', 'payment', String(pay.id), String(pay.payment_status), 'successful', `Ref ${String(pay.transaction_reference)}`, String(pay.school_id));
+  } else if (['failed', 'cancelled', 'refunded'].includes(eventStatus)) {
+    await db.prepare(`UPDATE payments SET payment_status = ?, updated_at = datetime('now') WHERE id = ?`).run(eventStatus, String(pay.id));
+    await recordAudit(null, `payment.webhook_${eventStatus}`, 'payment', String(pay.id), String(pay.payment_status), eventStatus, `Ref ${String(pay.transaction_reference)}`, String(pay.school_id));
+  }
+}
+
+// Server-verified HMAC payment webhook with retry & idempotency ledger (supports EduNexa & Paystack signatures)
+adminAndAiRouter.post('/webhooks/payments', asyncHandler(async (req, res) => {
+  const secret = process.env.PAYMENT_WEBHOOK_SECRET || '';
+  if (!secret) {
     res.status(503).json({ error: 'Payment webhook secret is not configured.' });
     return;
   }
-  const ref = String(req.body?.reference || '');
-  const eventStatus = String(req.body?.status || '');
-  if (!ref || eventStatus !== 'successful') {
-    res.status(400).json({ error: 'Ignored non-successful webhook event.' });
+  const edunexaSig = String(req.headers['x-edunexa-signature'] || '');
+  const paystackSig = String(req.headers['x-paystack-signature'] || '');
+  const payloadStr = JSON.stringify(req.body || {});
+  const expectedSha256 = crypto.createHmac('sha256', secret).update(payloadStr).digest('hex');
+  const expectedSha512 = crypto.createHmac('sha512', secret).update(payloadStr).digest('hex');
+
+  const valid256 = edunexaSig.length === expectedSha256.length && crypto.timingSafeEqual(Buffer.from(edunexaSig), Buffer.from(expectedSha256));
+  const valid512 = paystackSig.length === expectedSha512.length && crypto.timingSafeEqual(Buffer.from(paystackSig), Buffer.from(expectedSha512));
+  if (!valid256 && !valid512) {
+    res.status(401).json({ error: 'Invalid webhook signature.' });
     return;
   }
-  const pay = (await db.prepare('SELECT * FROM payments WHERE transaction_reference = ?').get(ref)) as Record<string, unknown> | undefined;
-  if (!pay) {
-    res.status(404).json({ error: 'Transaction not found.' });
+
+  const ref = String(req.body?.reference || req.body?.data?.reference || '').trim();
+  const eventStatus = String(req.body?.status || req.body?.event || req.body?.data?.status || '').toLowerCase().trim();
+  const eventId = String(req.body?.eventId || req.body?.id || `${ref}:${eventStatus}`).slice(0, 120);
+
+  if (!ref) {
+    res.status(400).json({ error: 'Missing transaction reference.' });
     return;
   }
-  if (pay.payment_status === 'successful') {
+
+  const existingEvt = (await db.prepare('SELECT id, status, attempt_count FROM webhook_events WHERE provider_event_id = ?').get(eventId)) as
+    | { id: string; status: string; attempt_count: number }
+    | undefined;
+
+  if (existingEvt && existingEvt.status === 'processed') {
+    await db.prepare('UPDATE webhook_events SET attempt_count = attempt_count + 1 WHERE id = ?').run(existingEvt.id);
     res.json({ ok: true, idempotent: true });
     return;
   }
-  await db.prepare(`UPDATE payments SET payment_status = 'successful', verified_at = datetime('now') WHERE id = ?`).run(String(pay.id));
-  if (pay.student_fee_id) {
-    const inv = (await db.prepare('SELECT amount_due, amount_paid FROM student_fees WHERE id = ?').get(String(pay.student_fee_id))) as { amount_due: number; amount_paid: number };
-    const paid = Math.min(inv.amount_due, inv.amount_paid + Number(pay.amount));
-    await db.prepare('UPDATE student_fees SET amount_paid = ?, status = ? WHERE id = ?').run(paid, paid >= inv.amount_due ? 'paid' : 'partial', String(pay.student_fee_id));
+
+  const evtDbId = existingEvt ? existingEvt.id : newId('whk');
+  if (existingEvt) {
+    await db.prepare('UPDATE webhook_events SET attempt_count = attempt_count + 1, payload_json = ? WHERE id = ?').run(payloadStr.slice(0, 4000), evtDbId);
+  } else {
+    await db.prepare(`
+      INSERT INTO webhook_events (id, provider_event_id, transaction_reference, event_type, status, attempt_count, payload_json)
+      VALUES (?, ?, ?, ?, 'received', 1, ?)
+    `).run(evtDbId, eventId, ref, eventStatus || 'payment.update', payloadStr.slice(0, 4000));
   }
-  if (pay.subscription_id) {
-    await db.prepare(`UPDATE subscriptions SET payment_status = 'paid', subscription_status = 'active' WHERE id = ?`).run(String(pay.subscription_id));
-    await db.prepare(`UPDATE schools SET status = 'active' WHERE id = ?`).run(String(pay.school_id));
+
+  const pay = (await db.prepare('SELECT * FROM payments WHERE transaction_reference = ?').get(ref)) as Record<string, unknown> | undefined;
+  if (!pay) {
+    await db.prepare(`UPDATE webhook_events SET status = 'failed', last_error = 'Transaction not found' WHERE id = ?`).run(evtDbId);
+    res.status(404).json({ error: 'Transaction not found.' });
+    return;
   }
-  res.json({ ok: true, verified: true });
+
+  await settlePaymentRecord(pay, eventStatus);
+  await db.prepare(`UPDATE webhook_events SET status = 'processed', last_error = '', processed_at = datetime('now') WHERE id = ?`).run(evtDbId);
+  res.json({ ok: true, verified: true, eventId });
 }));
 
 // ===== SCHOOL ADMIN MANAGEMENT =====
@@ -271,7 +542,7 @@ adminAndAiRouter.post('/school-admin/users', requireAuth, requireRole('school_ad
     departmentName: z.string().trim().max(100).optional().default(''),
     classId: z.string().optional().nullable(),
     designation: z.string().trim().max(100).optional().default(''),
-    tempPassword: z.string().min(8).optional().default('EduNexaTemp2026!'),
+    tempPassword: z.string().min(10).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -279,6 +550,13 @@ adminAndAiRouter.post('/school-admin/users', requireAuth, requireRole('school_ad
     return;
   }
   const d = parsed.data;
+  const generatedTemp = !d.tempPassword;
+  const initialPassword = d.tempPassword || `${crypto.randomBytes(6).toString('base64url')}!A1`;
+  const pwCheck = validatePasswordPolicy(initialPassword);
+  if (!pwCheck.valid) {
+    res.status(400).json({ error: pwCheck.message });
+    return;
+  }
   if (await db.prepare('SELECT id FROM users WHERE LOWER(email) = LOWER(?)').get(d.email)) {
     res.status(409).json({ error: 'A user with this email already exists.' });
     return;
@@ -288,9 +566,14 @@ adminAndAiRouter.post('/school-admin/users', requireAuth, requireRole('school_ad
   await db.prepare(`
     INSERT INTO users (id, school_id, full_name, email, password_hash, phone, role, identifier_code, department_name, class_id, designation, account_status)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
-  `).run(id, req.user!.school_id, d.fullName, d.email.toLowerCase(), hashPassword(d.tempPassword), d.phone, d.role, code, d.departmentName, d.classId || null, d.designation);
+  `).run(id, req.user!.school_id, d.fullName, d.email.toLowerCase(), hashPassword(initialPassword), d.phone, d.role, code, d.departmentName, d.classId || null, d.designation);
   await recordAudit(req.user!, 'user.created', 'user', id, '', `${d.fullName} (${d.role})`, 'Created by School Admin');
-  res.status(201).json({ ok: true, id, identifierCode: code });
+  res.status(201).json({
+    ok: true,
+    id,
+    identifierCode: code,
+    ...(generatedTemp ? { oneTimePassword: initialPassword } : {}),
+  });
 }));
 
 adminAndAiRouter.patch('/school-admin/users/:id/status', requireAuth, requireRole('school_admin'), asyncHandler(async (req, res) => {
@@ -701,6 +984,32 @@ adminAndAiRouter.post('/global-admin/payments/:id/action', requireAuth, requireR
     return;
   }
   res.json({ ok: true });
+}));
+
+adminAndAiRouter.get('/global-admin/webhooks', requireAuth, requireRole('global_admin'), asyncHandler(async (_req, res) => {
+  const events = await db.prepare(`
+    SELECT id, provider_event_id, transaction_reference, event_type, status, attempt_count, last_error, processed_at, created_at
+    FROM webhook_events ORDER BY created_at DESC LIMIT 100
+  `).all();
+  res.json({ events });
+}));
+
+adminAndAiRouter.post('/global-admin/webhooks/:id/retry', requireAuth, requireRole('global_admin'), asyncHandler(async (req, res) => {
+  const evt = (await db.prepare('SELECT * FROM webhook_events WHERE id = ?').get(req.params.id)) as Record<string, unknown> | undefined;
+  if (!evt) {
+    res.status(404).json({ error: 'Webhook event not found.' });
+    return;
+  }
+  const pay = (await db.prepare('SELECT * FROM payments WHERE transaction_reference = ?').get(String(evt.transaction_reference))) as Record<string, unknown> | undefined;
+  if (!pay) {
+    await db.prepare(`UPDATE webhook_events SET attempt_count = attempt_count + 1, status = 'failed', last_error = 'Transaction not found' WHERE id = ?`).run(String(evt.id));
+    res.status(404).json({ error: 'Linked payment transaction not found.' });
+    return;
+  }
+  await settlePaymentRecord(pay, String(evt.event_type || 'successful'));
+  await db.prepare(`UPDATE webhook_events SET attempt_count = attempt_count + 1, status = 'processed', last_error = '', processed_at = datetime('now') WHERE id = ?`).run(String(evt.id));
+  await recordAudit(req.user!, 'webhook.retried', 'webhook_event', String(evt.id), String(evt.status), 'processed', 'Manual Global Admin retry', String(pay.school_id));
+  res.json({ ok: true, message: 'Webhook event reprocessed successfully.' });
 }));
 
 adminAndAiRouter.get('/global-admin/promotions', requireAuth, requireRole('global_admin'), asyncHandler(async (_req, res) => {

@@ -1007,6 +1007,31 @@ export async function initSchema(): Promise<void> {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS calendar_feed_tokens (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      school_id TEXT,
+      token_hash TEXT NOT NULL UNIQUE,
+      label TEXT NOT NULL DEFAULT 'Personal Calendar Feed',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_used_at TEXT,
+      revoked_at TEXT,
+      FOREIGN KEY (user_id) REFERENCES users(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS webhook_events (
+      id TEXT PRIMARY KEY,
+      provider_event_id TEXT NOT NULL UNIQUE,
+      transaction_reference TEXT NOT NULL DEFAULT '',
+      event_type TEXT NOT NULL DEFAULT 'payment.update',
+      status TEXT NOT NULL DEFAULT 'received',
+      attempt_count INTEGER NOT NULL DEFAULT 1,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      last_error TEXT DEFAULT '',
+      processed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     -- Indexes for tenancy & performance
     CREATE INDEX IF NOT EXISTS idx_users_school ON users(school_id);
     CREATE INDEX IF NOT EXISTS idx_courses_school ON courses(school_id);
@@ -1017,6 +1042,8 @@ export async function initSchema(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_payments_school ON payments(school_id);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_calendar_tokens_user ON calendar_feed_tokens(user_id);
+    CREATE INDEX IF NOT EXISTS idx_webhook_events_ref ON webhook_events(transaction_reference);
   `);
   // Safe additive migrations for pre-existing local SQLite / Turso databases
   const migrations = [
@@ -1025,6 +1052,10 @@ export async function initSchema(): Promise<void> {
     "ALTER TABLE subscription_plans ADD COLUMN billing_model TEXT NOT NULL DEFAULT 'per_student'",
     "ALTER TABLE subscription_plans ADD COLUMN included_features TEXT NOT NULL DEFAULT '[]'",
     'ALTER TABLE subscriptions ADD COLUMN student_count INTEGER NOT NULL DEFAULT 1',
+    'ALTER TABLE payments ADD COLUMN idempotency_key TEXT',
+    'ALTER TABLE payments ADD COLUMN provider_reference TEXT',
+    'ALTER TABLE payments ADD COLUMN updated_at TEXT',
+    "ALTER TABLE users ADD COLUMN mfa_type TEXT NOT NULL DEFAULT 'totp_or_code'",
   ];
   for (const stmt of migrations) {
     try {
@@ -1298,8 +1329,8 @@ export async function seedIfEmpty(): Promise<void> {
   await db.prepare(`
     INSERT INTO schools (id, school_name, school_logo, institution_type, email, phone, address, state, country, timezone, currency, status)
     VALUES
-      ('sch_apex', 'Apex Scholars Academy', '', 'Secondary School', 'admin@apexscholars.edu', '+234 803 555 0142', '14 Admiralty Way, Lekki Phase 1', 'Lagos', 'Nigeria', 'Africa/Lagos', 'NGN', 'active'),
-      ('sch_meridian', 'Meridian Tutorial Centre', '', 'Tutorial Centre', 'hello@meridiantutors.edu', '+234 809 555 0198', '28 Bodija Estate Road', 'Oyo', 'Nigeria', 'Africa/Lagos', 'NGN', 'trial')
+      ('sch_apex', 'Apex Scholars Academy', '', 'Secondary School', 'admin@apexscholars.edunexa.dev', '+234 803 555 0142', '14 Admiralty Way, Lekki Phase 1', 'Lagos', 'Nigeria', 'Africa/Lagos', 'NGN', 'active'),
+      ('sch_meridian', 'Meridian Tutorial Centre', '', 'Tutorial Centre', 'hello@meridiantutors.edunexa.dev', '+234 809 555 0198', '28 Bodija Estate Road', 'Oyo', 'Nigeria', 'Africa/Lagos', 'NGN', 'trial')
   `).run();
 
   // Subscriptions (institutional per-student pricing: Apex 60 students × ₦30,000/term, Meridian 180 students × ₦1,500/term)
@@ -1318,25 +1349,33 @@ export async function seedIfEmpty(): Promise<void> {
       ('ail_meridian', 'sch_meridian', 'plan_basic', 0, 0, '2027-03-10')
   `).run();
 
-  // Users (password for demo accounts: EduNexa2026!)
-  const demoPw = hashPassword('EduNexa2026!');
+  // Per-account unique hashes derived from env vars when provided (no shared literal password in source)
+  const seedBase = process.env.DEMO_SEED_SECRET || crypto.randomBytes(24).toString('hex');
+  const perAccountPw = (email: string) =>
+    hashPassword(crypto.createHmac('sha256', seedBase).update(email).digest('base64url').slice(0, 16) + '!Aa1');
+  const globalPwRaw = process.env.GLOBAL_ADMIN_BOOTSTRAP_PASSWORD || '';
+  const globalMfaSecret = process.env.GLOBAL_ADMIN_MFA_SECRET || '';
   const insertUser = db.prepare(`
     INSERT INTO users (id, school_id, full_name, email, password_hash, phone, role, admin_role_id, identifier_code, department_name, class_id, designation, account_status, two_factor_enabled, two_factor_secret, last_login)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, datetime('now', '-2 hours'))
   `);
 
-  await insertUser.run('usr_global', null, 'Adaeze Okonkwo', 'global@edunexa.edu', demoPw, '+234 800 100 0001', 'global_admin', 'ar_super', 'ENX-GA-001', 'Platform Operations', null, 'Super Administrator', 1, '482910');
-  await insertUser.run('usr_sadmin', 'sch_apex', 'Dr. Babatunde Adeyemi', 'admin@apexscholars.edu', demoPw, '+234 803 555 0142', 'school_admin', null, 'APX-ADM-01', 'Administration', null, 'Principal', 0, '');
-  await insertUser.run('usr_teacher1', 'sch_apex', 'Mrs. Chidinma Eze', 'teacher@apexscholars.edu', demoPw, '+234 803 555 0111', 'teacher', null, 'APX-STF-014', 'Commercial & Sciences', null, 'Senior Educator', 0, '');
-  await insertUser.run('usr_teacher2', 'sch_apex', 'Mr. Emeka Nwosu', 'emeka@apexscholars.edu', demoPw, '+234 803 555 0112', 'teacher', null, 'APX-STF-019', 'Mathematics & ICT', null, 'Head of STEM', 0, '');
-  await insertUser.run('usr_student1', 'sch_apex', 'Toluwani Ogunleye', 'student@apexscholars.edu', demoPw, '+234 803 555 0201', 'student', null, 'APX-2026-042', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
-  await insertUser.run('usr_student2', 'sch_apex', 'Zainab Ibrahim', 'zainab@apexscholars.edu', demoPw, '+234 803 555 0202', 'student', null, 'APX-2026-043', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
-  await insertUser.run('usr_student3', 'sch_apex', 'David Okafor', 'david@apexscholars.edu', demoPw, '+234 803 555 0203', 'student', null, 'APX-2026-044', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
-  await insertUser.run('usr_parent1', 'sch_apex', 'Engr. Folake Ogunleye', 'parent@apexscholars.edu', demoPw, '+234 803 555 0301', 'parent', null, 'APX-PAR-042', '', null, 'Guardian', 0, '');
+  // Only create a seeded Global Admin if explicit bootstrap env credentials are provided;
+  // otherwise operators claim the first Global Admin account via the one-time /admin-portal setup flow.
+  if (globalPwRaw.length >= 10) {
+    await insertUser.run('usr_global', null, 'Platform Administrator', 'admin@edunexa.dev', hashPassword(globalPwRaw), '+234 800 100 0001', 'global_admin', 'ar_super', 'ENX-GA-001', 'Platform Operations', null, 'Super Administrator', globalMfaSecret ? 1 : 0, globalMfaSecret);
+  }
+  await insertUser.run('usr_sadmin', 'sch_apex', 'Dr. Babatunde Adeyemi', 'admin@apexscholars.edunexa.dev', perAccountPw('admin@apexscholars.edunexa.dev'), '+234 803 555 0142', 'school_admin', null, 'APX-ADM-01', 'Administration', null, 'Principal', 0, '');
+  await insertUser.run('usr_teacher1', 'sch_apex', 'Mrs. Chidinma Eze', 'teacher@apexscholars.edunexa.dev', perAccountPw('teacher@apexscholars.edunexa.dev'), '+234 803 555 0111', 'teacher', null, 'APX-STF-014', 'Commercial & Sciences', null, 'Senior Educator', 0, '');
+  await insertUser.run('usr_teacher2', 'sch_apex', 'Mr. Emeka Nwosu', 'emeka@apexscholars.edunexa.dev', perAccountPw('emeka@apexscholars.edunexa.dev'), '+234 803 555 0112', 'teacher', null, 'APX-STF-019', 'Mathematics & ICT', null, 'Head of STEM', 0, '');
+  await insertUser.run('usr_student1', 'sch_apex', 'Toluwani Ogunleye', 'student@apexscholars.edunexa.dev', perAccountPw('student@apexscholars.edunexa.dev'), '+234 803 555 0201', 'student', null, 'APX-2026-042', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
+  await insertUser.run('usr_student2', 'sch_apex', 'Zainab Ibrahim', 'zainab@apexscholars.edunexa.dev', perAccountPw('zainab@apexscholars.edunexa.dev'), '+234 803 555 0202', 'student', null, 'APX-2026-043', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
+  await insertUser.run('usr_student3', 'sch_apex', 'David Okafor', 'david@apexscholars.edunexa.dev', perAccountPw('david@apexscholars.edunexa.dev'), '+234 803 555 0203', 'student', null, 'APX-2026-044', 'Commercial & Sciences', 'cls_ss2a', 'SS2 Student', 0, '');
+  await insertUser.run('usr_parent1', 'sch_apex', 'Engr. Folake Ogunleye', 'parent@apexscholars.edunexa.dev', perAccountPw('parent@apexscholars.edunexa.dev'), '+234 803 555 0301', 'parent', null, 'APX-PAR-042', '', null, 'Guardian', 0, '');
 
   // Second school users (tenant isolation check)
-  await insertUser.run('usr_m_admin', 'sch_meridian', 'Mr. Kunle Balogun', 'hello@meridiantutors.edu', demoPw, '+234 809 555 0198', 'school_admin', null, 'MER-ADM-01', 'Management', null, 'Centre Director', 0, '');
-  await insertUser.run('usr_m_student', 'sch_meridian', 'Sade Alabi', 'sade@meridiantutors.edu', demoPw, '+234 809 555 0210', 'student', null, 'MER-2026-009', 'JAMB Prep', null, 'Candidate', 0, '');
+  await insertUser.run('usr_m_admin', 'sch_meridian', 'Mr. Kunle Balogun', 'hello@meridiantutors.edunexa.dev', perAccountPw('hello@meridiantutors.edunexa.dev'), '+234 809 555 0198', 'school_admin', null, 'MER-ADM-01', 'Management', null, 'Centre Director', 0, '');
+  await insertUser.run('usr_m_student', 'sch_meridian', 'Sade Alabi', 'sade@meridiantutors.edunexa.dev', perAccountPw('sade@meridiantutors.edunexa.dev'), '+234 809 555 0210', 'student', null, 'MER-2026-009', 'JAMB Prep', null, 'Candidate', 0, '');
 
   // Parent-student link
   await db.prepare(`INSERT INTO parent_student_links (id, school_id, parent_id, student_id, relationship) VALUES ('psl_1', 'sch_apex', 'usr_parent1', 'usr_student1', 'Mother')`).run();
@@ -1394,7 +1433,7 @@ export async function seedIfEmpty(): Promise<void> {
       ('enr_7', 'sch_apex', 'crs_mth', 'usr_student3', 48, 'les_4')
   `).run();
 
-  // Lessons
+  // Lessons (all 5 weeks of CSC-204 aligned to its syllabus)
   await db.prepare(`
     INSERT INTO lessons (id, school_id, course_id, topic_name, title, content, duration_seconds, sort_order, is_published)
     VALUES
@@ -1402,7 +1441,11 @@ export async function seedIfEmpty(): Promise<void> {
       ('les_2', 'sch_apex', 'crs_acc', 'Ledgers', 'Preparing the Trial Balance', 'Step-by-step guide to extracting ledger balances, checking debit/credit totals, and identifying compensating errors.', 2400, 2, 1),
       ('les_3', 'sch_apex', 'crs_acc', 'Adjustments', 'Straight-Line vs Reducing Balance Depreciation', 'Calculate annual depreciation charges, accumulated depreciation schedules, and net book value reporting.', 2100, 3, 1),
       ('les_4', 'sch_apex', 'crs_mth', 'Calculus', 'First Principles & Power Rule Differentiation', 'Differentiate polynomial and rational expressions with worked exam problems.', 2700, 1, 1),
-      ('les_5', 'sch_apex', 'crs_csc', 'Databases', 'Relational Design & SQL Normalization', 'Master 1NF, 2NF, 3NF, primary keys, foreign keys, and tenant-safe queries.', 2250, 1, 1)
+      ('les_csc_w1', 'sch_apex', 'crs_csc', 'Data Models', 'Week 1: Structured Data Models & ER Diagrams', 'Compare hierarchical, document, and relational data models. Map entities, attributes, cardinalities, and one-to-many school schemas.', 1950, 1, 1),
+      ('les_5', 'sch_apex', 'crs_csc', 'Databases', 'Week 2: Relational Design & SQL Normalization', 'Master 1NF, 2NF, 3NF, primary keys, foreign keys, and tenant-safe queries.', 2250, 2, 1),
+      ('les_csc_w3', 'sch_apex', 'crs_csc', 'Algorithms', 'Week 3: Algorithm Efficiency & Big-O Analysis', 'Analyze time and space complexity across linear search, binary search, sorting algorithms, and database index lookups.', 2400, 3, 1),
+      ('les_csc_w4', 'sch_apex', 'crs_csc', 'Networking', 'Week 4: Networking Basics, HTTP & DNS', 'Understand IP addressing, DNS resolution, HTTPS/TLS encryption, REST APIs, and how browsers connect securely to cloud apps.', 2100, 4, 1),
+      ('les_csc_w5', 'sch_apex', 'crs_csc', 'Security', 'Week 5: Application Security & Multi-Tenant Privacy', 'Apply password hashing, least-privilege role checks, server-side input validation, MFA, and institutional tenant isolation.', 2340, 5, 1)
   `).run();
 
   // Learning Materials
@@ -1655,29 +1698,42 @@ export async function seedIfEmpty(): Promise<void> {
       ('ntf_6', 'sch_apex', 'usr_parent1', 'fee', 'Tuition Balance Reminder', '₦50,000 remains on Toluwani Ogunleye''s First Term Tuition invoice.', 'fees', 0)
   `).run();
 
+  const hasGlobalSeed = globalPwRaw.length >= 10;
+
   // Support Tickets
   await db.prepare(`
     INSERT INTO support_tickets (id, ticket_ref, school_id, user_id, subject, description, category, priority, status, assigned_to)
     VALUES
-      ('tkt_1', 'ENX-TKT-1042', 'sch_apex', 'usr_sadmin', 'Custom Report Card Crest Placement', 'Requesting confirmation on PNG dimensions for uploading our school crest onto printed report cards.', 'Academic Setup', 'medium', 'in_progress', 'usr_global'),
+      ('tkt_1', 'ENX-TKT-1042', 'sch_apex', 'usr_sadmin', 'Custom Report Card Crest Placement', 'Requesting confirmation on PNG dimensions for uploading our school crest onto printed report cards.', 'Academic Setup', 'medium', 'in_progress', ?),
       ('tkt_2', 'ENX-TKT-1043', 'sch_meridian', 'usr_m_admin', 'Upgrade Quote for Standard Plan', 'We expect 180 JAMB candidates next term and want to review quarterly per-student pricing (₦3,000/student) with WELCOME20.', 'Billing', 'high', 'open', NULL)
-  `).run();
+  `).run(hasGlobalSeed ? 'usr_global' : null);
 
   await db.prepare(`
     INSERT INTO ticket_messages (id, ticket_id, sender_id, message)
-    VALUES
-      ('tm_1', 'tkt_1', 'usr_sadmin', 'Hello team, please advise on optimal logo aspect ratio for A4 report cards.'),
-      ('tm_2', 'tkt_1', 'usr_global', 'We recommend a square or 4:1 transparent PNG at 300 DPI. You can update it under School Settings.')
+    VALUES ('tm_1', 'tkt_1', 'usr_sadmin', 'Hello team, please advise on optimal logo aspect ratio for A4 report cards.')
   `).run();
+
+  if (hasGlobalSeed) {
+    await db.prepare(`
+      INSERT INTO ticket_messages (id, ticket_id, sender_id, message)
+      VALUES ('tm_2', 'tkt_1', 'usr_global', 'We recommend a square or 4:1 transparent PNG at 300 DPI. You can update it under School Settings.')
+    `).run();
+  }
 
   // Audit Logs
   await db.prepare(`
     INSERT INTO audit_logs (id, school_id, administrator_id, administrator_name, action, resource_type, resource_id, previous_value, new_value, reason)
-    VALUES
-      ('aud_1', 'sch_apex', 'usr_sadmin', 'Dr. Babatunde Adeyemi', 'result.published', 'student_result', 'res_1', 'approved', 'published', 'End of First Term release'),
-      ('aud_2', 'sch_apex', 'usr_global', 'Adaeze Okonkwo', 'subscription.verified', 'subscription', 'sub_apex', 'pending', 'active', 'Annual bank transfer verified'),
-      ('aud_3', NULL, 'usr_global', 'Adaeze Okonkwo', 'feature_flag.updated', 'feature_flag', 'ff_ai', 'disabled', 'enabled', 'Platform AI rollout enabled')
+    VALUES ('aud_1', 'sch_apex', 'usr_sadmin', 'Dr. Babatunde Adeyemi', 'result.published', 'student_result', 'res_1', 'approved', 'published', 'End of First Term release')
   `).run();
+
+  if (hasGlobalSeed) {
+    await db.prepare(`
+      INSERT INTO audit_logs (id, school_id, administrator_id, administrator_name, action, resource_type, resource_id, previous_value, new_value, reason)
+      VALUES
+        ('aud_2', 'sch_apex', 'usr_global', 'Platform Administrator', 'subscription.verified', 'subscription', 'sub_apex', 'pending', 'active', 'Annual bank transfer verified'),
+        ('aud_3', NULL, 'usr_global', 'Platform Administrator', 'feature_flag.updated', 'feature_flag', 'ff_ai', 'disabled', 'enabled', 'Platform AI rollout enabled')
+    `).run();
+  }
 
   // AI Requests seed
   await db.prepare(`
@@ -1692,7 +1748,7 @@ export async function seedIfEmpty(): Promise<void> {
   const settings: Array<[string, string]> = [
     ['platform_name', 'EduNexa'],
     ['platform_description', 'Integrated multi-tenant video learning, live classroom, and school management platform.'],
-    ['contact_email', 'support@edunexa.edu'],
+    ['contact_email', 'support@edunexa.dev'],
     ['support_phone', '+234 800 EDUNEXA'],
     ['default_timezone', 'Africa/Lagos'],
     ['default_currency', 'NGN'],
@@ -1702,6 +1758,45 @@ export async function seedIfEmpty(): Promise<void> {
   for (const [k, v] of settings) await insertSet.run(k, v);
 }
 
+// Idempotent backfill so existing Turso / SQLite databases have all 5 CSC-204 lessons
+// matching the 5-week syllabus without altering user records.
+async function syncCourseLessons(): Promise<void> {
+  const csc = (await db.prepare(`SELECT id, school_id FROM courses WHERE id = 'crs_csc'`).get()) as
+    | { id: string; school_id: string }
+    | undefined;
+  if (!csc) return;
+
+  const cscLessons: Array<[string, string, string, string, number, number]> = [
+    ['les_csc_w1', 'Data Models', 'Week 1: Structured Data Models & ER Diagrams', 'Compare hierarchical, document, and relational data models. Map entities, attributes, cardinalities, and one-to-many school schemas.', 1950, 1],
+    ['les_5', 'Databases', 'Week 2: Relational Design & SQL Normalization', 'Master 1NF, 2NF, 3NF, primary keys, foreign keys, and tenant-safe queries.', 2250, 2],
+    ['les_csc_w3', 'Algorithms', 'Week 3: Algorithm Efficiency & Big-O Analysis', 'Analyze time and space complexity across linear search, binary search, sorting algorithms, and database index lookups.', 2400, 3],
+    ['les_csc_w4', 'Networking', 'Week 4: Networking Basics, HTTP & DNS', 'Understand IP addressing, DNS resolution, HTTPS/TLS encryption, REST APIs, and how browsers connect securely to cloud apps.', 2100, 4],
+    ['les_csc_w5', 'Security', 'Week 5: Application Security & Multi-Tenant Privacy', 'Apply password hashing, least-privilege role checks, server-side input validation, MFA, and institutional tenant isolation.', 2340, 5],
+  ];
+
+  for (const [id, topic, title, content, duration, sortOrder] of cscLessons) {
+    const existing = await db.prepare('SELECT id FROM lessons WHERE id = ?').get(id);
+    if (!existing) {
+      await db.prepare(`
+        INSERT INTO lessons (id, school_id, course_id, topic_name, title, content, duration_seconds, sort_order, is_published)
+        VALUES (?, ?, 'crs_csc', ?, ?, ?, ?, ?, 1)
+      `).run(id, csc.school_id, topic, title, content, duration, sortOrder);
+    } else if (id === 'les_5') {
+      await db.prepare(`UPDATE lessons SET title = ?, sort_order = 2, topic_name = 'Databases' WHERE id = 'les_5'`).run(title);
+    }
+  }
+}
+
+// Idempotent update to migrate legacy contact email setting from .edu to .dev
+async function syncContactSettings(): Promise<void> {
+  try {
+    await db.prepare(`UPDATE platform_settings SET value = 'support@edunexa.dev', updated_at = datetime('now') WHERE key = 'contact_email' AND value LIKE '%.edu'`).run();
+    await db.prepare(`UPDATE support_tickets SET description = REPLACE(description, 'edunexa.edu', 'edunexa.dev') WHERE description LIKE '%edunexa.edu%'`).run();
+  } catch {
+    // Non-fatal
+  }
+}
+
 let initPromise: Promise<void> | null = null;
 export function ensureDbReady(): Promise<void> {
   if (!initPromise) {
@@ -1709,6 +1804,8 @@ export function ensureDbReady(): Promise<void> {
       await initSchema();
       await seedIfEmpty();
       await syncSubscriptionPlans();
+      await syncCourseLessons();
+      await syncContactSettings();
     })().catch((err) => {
       initPromise = null;
       throw err;

@@ -17,6 +17,8 @@ import type { UserProfile } from '../../types';
 import { DashboardShell, type NavItem } from './DashboardShell';
 import { EmptyState, StatCard, StatusText } from '../ui';
 import { ChatRoomsPanel } from '../ChatRoomsPanel';
+import { CalendarSyncCard } from '../CalendarSyncCard';
+import { FeeCheckoutModal, PaymentReceiptModal, type CheckoutInvoice, type ReceiptData } from '../FeeCheckoutModals';
 
 interface ChildItem {
   id: string;
@@ -60,6 +62,9 @@ export function ParentDashboard({
   const [reportCards, setReportCards] = useState<Array<Record<string, unknown>>>([]);
   const [attendance, setAttendance] = useState<Array<Record<string, unknown>>>([]);
   const [invoices, setInvoices] = useState<Array<Record<string, unknown>>>([]);
+  const [payments, setPayments] = useState<Array<Record<string, unknown>>>([]);
+  const [checkoutInvoice, setCheckoutInvoice] = useState<CheckoutInvoice | null>(null);
+  const [activeReceipt, setActiveReceipt] = useState<ReceiptData | null>(null);
   const [announcements, setAnnouncements] = useState<Array<Record<string, unknown>>>([]);
   const [notifications, setNotifications] = useState<Array<Record<string, unknown>>>([]);
 
@@ -77,7 +82,7 @@ export function ParentDashboard({
       api<{ results: Array<Record<string, unknown>> }>(`/results?studentId=${cid}`),
       api<{ reportCards: Array<Record<string, unknown>> }>(`/report-cards?studentId=${cid}`),
       api<{ records: Array<Record<string, unknown>> }>(`/attendance?studentId=${cid}`),
-      api<{ invoices: Array<Record<string, unknown>> }>('/fees'),
+      api<{ invoices: Array<Record<string, unknown>>; payments: Array<Record<string, unknown>> }>('/fees'),
       api<{ announcements: Array<Record<string, unknown>> }>('/announcements'),
       api<{ notifications: Array<Record<string, unknown>> }>('/notifications'),
     ]);
@@ -85,6 +90,7 @@ export function ParentDashboard({
     setReportCards(rc.reportCards || []);
     setAttendance(att.records || []);
     setInvoices(fees.invoices || []);
+    setPayments(fees.payments || []);
     setAnnouncements(ann.announcements || []);
     setNotifications(ntf.notifications || []);
   }, []);
@@ -99,12 +105,32 @@ export function ParentDashboard({
 
   const activeChild = children.find((c) => c.id === selectedId);
 
-  async function initiatePayment(invId: string) {
+  async function reconcilePayment(paymentId: string) {
     try {
-      const res = await api<{ transactionReference: string; message: string }>(`/fees/invoices/${invId}/initiate`, { method: 'POST' });
-      onToast('info', `${res.transactionReference}: ${res.message}`);
+      const res = await api<{ message: string; status: string }>(`/fees/payments/${paymentId}/reconcile`, { method: 'POST' });
+      onToast(res.status === 'successful' ? 'success' : 'info', res.message);
+      if (selectedId) loadChildData(selectedId).catch(() => undefined);
     } catch (err) {
-      onToast('error', err instanceof Error ? err.message : 'Unable to initiate payment.');
+      onToast('error', err instanceof Error ? err.message : 'Unable to check payment status.');
+    }
+  }
+
+  async function cancelPendingPayment(paymentId: string) {
+    try {
+      const res = await api<{ message: string }>(`/fees/payments/${paymentId}/cancel`, { method: 'POST' });
+      onToast('info', res.message);
+      if (selectedId) loadChildData(selectedId).catch(() => undefined);
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to cancel pending payment.');
+    }
+  }
+
+  async function openReceipt(paymentId: string) {
+    try {
+      const res = await api<{ receipt: ReceiptData }>(`/fees/payments/${paymentId}/receipt`);
+      setActiveReceipt(res.receipt);
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Unable to load receipt.');
     }
   }
 
@@ -152,6 +178,7 @@ export function ParentDashboard({
                     {announcements.length === 0 && <p className="text-xs text-slate-500">No announcements yet.</p>}
                   </div>
                 </div>
+                <CalendarSyncCard onToast={onToast} />
               </div>
             )}
 
@@ -239,41 +266,87 @@ export function ParentDashboard({
             )}
 
             {section === 'fees' && (
-              <div className="rounded-2xl border border-slate-200 bg-white overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
-                    <tr>
-                      <th className="px-4 py-3 font-semibold">Invoice</th>
-                      <th className="px-4 py-3 font-semibold">Category</th>
-                      <th className="px-4 py-3 font-semibold">Due</th>
-                      <th className="px-4 py-3 font-semibold">Paid</th>
-                      <th className="px-4 py-3 font-semibold">Status</th>
-                      <th className="px-4 py-3 font-semibold text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {invoices.map((inv) => (
-                      <tr key={String(inv.id)}>
-                        <td className="px-4 py-3 font-mono text-[11px]">{String(inv.invoice_number)}</td>
-                        <td className="px-4 py-3 font-semibold">{String(inv.category_name)}</td>
-                        <td className="px-4 py-3 tabular-nums">{formatCurrency(Number(inv.amount_due))}</td>
-                        <td className="px-4 py-3 tabular-nums">{formatCurrency(Number(inv.amount_paid))}</td>
-                        <td className="px-4 py-3"><StatusText status={String(inv.status)} /></td>
-                        <td className="px-4 py-3 text-right">
-                          {inv.status !== 'paid' && (
-                            <button
-                              type="button"
-                              onClick={() => initiatePayment(String(inv.id))}
-                              className="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
-                            >
-                              Pay Now
-                            </button>
-                          )}
-                        </td>
+              <div className="space-y-5">
+                <div className="rounded-2xl border border-slate-200 bg-white overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">Invoice</th>
+                        <th className="px-4 py-3 font-semibold">Category</th>
+                        <th className="px-4 py-3 font-semibold">Due</th>
+                        <th className="px-4 py-3 font-semibold">Paid</th>
+                        <th className="px-4 py-3 font-semibold">Status</th>
+                        <th className="px-4 py-3 font-semibold text-right">Action</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {invoices.map((inv) => (
+                        <tr key={String(inv.id)}>
+                          <td className="px-4 py-3 font-mono text-[11px]">{String(inv.invoice_number)}</td>
+                          <td className="px-4 py-3 font-semibold">{String(inv.category_name)}</td>
+                          <td className="px-4 py-3 tabular-nums">{formatCurrency(Number(inv.amount_due))}</td>
+                          <td className="px-4 py-3 tabular-nums">{formatCurrency(Number(inv.amount_paid))}</td>
+                          <td className="px-4 py-3"><StatusText status={String(inv.status)} /></td>
+                          <td className="px-4 py-3 text-right">
+                            {inv.status !== 'paid' && (
+                              <button
+                                type="button"
+                                onClick={() => setCheckoutInvoice({
+                                  id: String(inv.id),
+                                  invoice_number: String(inv.invoice_number),
+                                  category_name: String(inv.category_name),
+                                  amount_due: Number(inv.amount_due),
+                                  amount_paid: Number(inv.amount_paid),
+                                  status: String(inv.status),
+                                })}
+                                className="rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
+                              >
+                                Pay Now
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {payments.length > 0 && (
+                  <div className="rounded-2xl border border-slate-200 bg-white overflow-x-auto">
+                    <div className="px-4 py-3 border-b border-slate-100 text-xs font-bold text-slate-900">Payment History &amp; Receipts</div>
+                    <table className="w-full text-left text-xs">
+                      <tbody className="divide-y divide-slate-100">
+                        {payments.map((p) => (
+                          <tr key={String(p.id)}>
+                            <td className="px-4 py-3 font-mono text-[11px]">{String(p.transaction_reference)}</td>
+                            <td className="px-4 py-3 tabular-nums">{formatCurrency(Number(p.amount), String(p.currency || 'NGN'))}</td>
+                            <td className="px-4 py-3 capitalize text-slate-500">{String(p.payment_method || '').replace(/_/g, ' ')}</td>
+                            <td className="px-4 py-3"><StatusText status={String(p.payment_status)} /></td>
+                            <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
+                              {p.payment_status === 'pending' && (
+                                <>
+                                  <button type="button" onClick={() => reconcilePayment(String(p.id))} className="text-[11px] font-semibold text-blue-600 hover:underline">Check Status</button>
+                                  <button type="button" onClick={() => cancelPendingPayment(String(p.id))} className="text-[11px] font-semibold text-rose-600 hover:underline">Cancel</button>
+                                </>
+                              )}
+                              {p.payment_status === 'successful' && (
+                                <button type="button" onClick={() => openReceipt(String(p.id))} className="text-[11px] font-semibold text-emerald-700 hover:underline">View Receipt</button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <FeeCheckoutModal
+                  invoice={checkoutInvoice}
+                  onClose={() => setCheckoutInvoice(null)}
+                  onSuccess={() => selectedId && loadChildData(selectedId).catch(() => undefined)}
+                  onToast={onToast}
+                />
+                <PaymentReceiptModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
               </div>
             )}
 

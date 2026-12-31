@@ -4,19 +4,27 @@ import { X, AlertCircle, CheckCircle2, Info } from 'lucide-react';
 export const EDUNEXA_LOGO = '/assets/aistudio/EDU_NEXA_Liner_1_006d3978.png';
 
 export function BrandLogo({ className = 'h-9', onClick }: { className?: string; onClick?: () => void }) {
+  const [imgFailed, setImgFailed] = React.useState(false);
   return (
     <button
       type="button"
       onClick={onClick}
-      className="flex items-center shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+      className="brand-logo-wrap inline-flex items-center shrink-0 overflow-visible focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
       aria-label="EduNexa Home"
     >
-      <img
-        src={EDUNEXA_LOGO}
-        alt="EduNexa — Learn, Grow, Succeed"
-        className={`${className} w-auto object-contain`}
-        referrerPolicy="no-referrer"
-      />
+      {imgFailed ? (
+        <span className="font-display font-extrabold text-lg tracking-tight text-blue-700 leading-none">
+          Edu<span className="text-slate-900">Nexa</span>
+        </span>
+      ) : (
+        <img
+          src={EDUNEXA_LOGO}
+          alt="EduNexa — Learn, Grow, Succeed"
+          onError={() => setImgFailed(true)}
+          className={`${className} w-auto max-w-full object-contain object-left block`}
+          referrerPolicy="no-referrer"
+        />
+      )}
     </button>
   );
 }
